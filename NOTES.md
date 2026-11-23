@@ -30,6 +30,13 @@ State and decisions so a new session can pick up without re-reading history.
 - **Table data editing**: only tables with a primary key; changes saved as DELETE/UPDATE/INSERT in one transaction (`save_changes`, unit-tested).
 - **Persistence**: eframe storage key `"state"` (connections, open scripts, fetch size). Passwords kept only if "Save password" is ticked.
 
+## Packaging
+
+- Installer: `cargo packager --release` (cargo-packager 0.11.8, installed in ~/.cargo/bin). Config is in `[package.metadata.packager]` in Cargo.toml: NSIS, `installer-mode = "currentUser"` (note: *installer*-mode), output in `dist/` (git-ignored). Associates .sqlite/.sqlite3/.db3.
+- `build.rs` embeds `assets/icon.ico` + product name via winresource (MSVC rc.exe); `assets/icon.png` is the window icon (`include_bytes!`). `assets/make_icon.py` (Pillow) redraws both. The image generator had no fal.ai key, so the icon is drawn in code.
+- `sqlite_arg` picks a database file from the command line → `App::open_sqlite_file` reuses or adds the connection. With a file on first start, no sample DB is created.
+- Release profile: thin LTO, stripped (exe ≈ 17.6 MB, installer ≈ 6.3 MB). Release builds have no console window (`windows_subsystem`).
+
 ## Traps
 
 - Renderer is **glow** (`default-features = false`): the wgpu renderer randomly killed the process (exit 2173) on this machine. Keep the `system_fonts` feature or emoji icons render as boxes.

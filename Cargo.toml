@@ -2,6 +2,7 @@
 name = "rustdb-studio"
 version = "0.1.0"
 edition = "2021"
+description = "A desktop database manager for SQLite, PostgreSQL and MySQL"
 
 [[bin]]
 name = "rustdb-studio"
@@ -19,6 +20,30 @@ serde_json = "1"
 rust_xlsxwriter = "0.104"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+# Windows installer: `cargo packager --release`  ->  dist/RustDB Studio_<version>_x64-setup.exe
+[package.metadata.packager]
+product-name = "RustDB Studio"
+identifier = "dev.rustdbstudio.app"
+publisher = "RustDB Studio"
+category = "DeveloperTool"
+icons = ["assets/icon.png"]
+before-packaging-command = "cargo build --release"
+binaries-dir = "target/release"
+out-dir = "dist"
+formats = ["nsis"]
+binaries = [{ path = "rustdb-studio", main = true }]
+# Double-clicking a SQLite file opens it in the app.
+file-associations = [{ extensions = ["sqlite", "sqlite3", "db3"], name = "SQLite database", description = "SQLite database" }]
+
+[package.metadata.packager.nsis]
+installer-icon = "assets/icon.ico"
+# Installs for the current user only: no administrator prompt.
+installer-mode = "currentUser"
+compression = "lzma"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 winit = "0.30"
 
@@ -27,3 +52,9 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# The version people install: smaller and faster.
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 4

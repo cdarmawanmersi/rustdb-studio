@@ -27,11 +27,16 @@ fn main() -> eframe::Result {
         .position(|a| a == "--screenshot")
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from);
+    // A database file to open (double-clicked in Explorer, or "Open with").
+    let open_file = sqlite_arg(&args);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(APP_NAME)
         .with_inner_size([1360.0, 840.0])
         .with_min_inner_size([800.0, 500.0]);
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(icon);
+    }
     if shot.is_some() {
         viewport = viewport.with_active(false);
         #[cfg(windows)]
@@ -53,7 +58,26 @@ fn main() -> eframe::Result {
         }));
     }
     // ponytail: OpenGL renderer; the wgpu one randomly killed the process (exit 2173) on this machine.
-    eframe::run_native(APP_NAME, options, Box::new(move |cc| Ok(Box::new(App::new(cc, shot)))))
+    eframe::run_native(APP_NAME, options, Box::new(move |cc| Ok(Box::new(App::new(cc, shot, open_file)))))
+}
+
+/// The SQLite file given on the command line, if any (not the `--screenshot` picture path).
+fn sqlite_arg(args: &[String]) -> Option<PathBuf> {
+    let mut skip_next = false;
+    for a in args.iter().skip(1) {
+        if std::mem::take(&mut skip_next) {
+            continue;
+        }
+        if a == "--screenshot" {
+            skip_next = true;
+            continue;
+        }
+        let lower = a.to_lowercase();
+        if !a.starts_with("--") && [".sqlite", ".sqlite3", ".db3", ".db"].iter().any(|e| lower.ends_with(e)) {
+            return Some(PathBuf::from(a));
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------- state
@@ -553,7 +577,7 @@ GROUP BY c.id\n\
 ORDER BY revenue DESC;\n";
 
 impl App {
-    fn new(cc: &eframe::CreationContext, shot: Option<PathBuf>) -> Self {
+    fn new(cc: &eframe::CreationContext, shot: Option<PathBuf>, open_file: Option<PathBuf>) -> Self {
         let saved: Option<Saved> =
             if shot.is_none() { cc.storage.and_then(|s| eframe::get_value(s, "state")) } else { None };
         let dark = saved.as_ref().is_none_or(|s| s.dark);
@@ -603,6 +627,8 @@ impl App {
                     app.tabs.push(Tab::Sql(new_sql_tab(title, conn, text)));
                 }
             }
+            // First start by opening a database file: no sample needed.
+            _ if open_file.is_some() => {}
             _ => {
                 // First start: a ready-to-explore sample database.
                 let path = if app.shot.is_some() {
@@ -625,7 +651,32 @@ impl App {
                 app.apply(Action::NewSql(Some(id), SAMPLE_SQL.into(), true));
             }
         }
+        if let Some(file) = open_file {
+            app.open_sqlite_file(&file);
+        }
         app
+    }
+
+    /// Open a SQLite file: reuse a saved connection to it, or add one, then connect and start a script.
+    fn open_sqlite_file(&mut self, file: &std::path::Path) {
+        let full = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+        // Windows paths: compare without the \\?\ prefix and case-insensitively.
+        let norm = |p: &std::path::Path| p.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase();
+        let want = norm(&full);
+        let existing = self.conns.iter().find(|c| {
+            c.cfg.kind == Kind::Sqlite
+                && norm(&std::fs::canonicalize(&c.cfg.path).unwrap_or_else(|_| PathBuf::from(&c.cfg.path))) == want
+        });
+        let id = match existing {
+            Some(c) => c.id,
+            None => {
+                let name = file.file_name().map_or_else(|| "Database".into(), |n| n.to_string_lossy().to_string());
+                let path = full.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+                self.add_conn(ConnConfig { name, kind: Kind::Sqlite, path, ..Default::default() })
+            }
+        };
+        self.apply(Action::Connect(id));
+        self.apply(Action::NewSql(Some(id), String::new(), false));
     }
 
     fn add_conn(&mut self, cfg: ConnConfig) -> u64 {
@@ -4137,6 +4188,15 @@ mod tests {
         e.tx_open = true;
         e.end_tx(true).unwrap();
         assert_eq!(read(e.live.as_mut().unwrap()), "b");
+    }
+
+    #[test]
+    fn finds_database_file_argument() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(sqlite_arg(&a(&["app.exe", r"C:\data\Shop.SQLite"])), Some(PathBuf::from(r"C:\data\Shop.SQLite")));
+        assert_eq!(sqlite_arg(&a(&["app.exe", "--screenshot", "x.db"])), None); // the picture path isn't a database
+        assert_eq!(sqlite_arg(&a(&["app.exe", "--screenshot", "p.png", "my.db3"])), Some(PathBuf::from("my.db3")));
+        assert_eq!(sqlite_arg(&a(&["app.exe", "notes.txt"])), None);
     }
 
     #[test]

@@ -29,3 +29,17 @@ cargo run --release
 ```
 
 `--screenshot <file.png>` starts the app, draws about 120 frames, saves a picture of the window and exits.
+Passing a SQLite file (`rustdb-studio.exe shop.sqlite`) opens it straight away.
+
+## Windows installer
+
+```sh
+cargo install cargo-packager --locked   # once
+cargo packager --release                # -> dist/rustdb-studio_<version>_x64-setup.exe
+```
+
+The installer is self-contained (all database drivers are built in) and installs for the current user without an
+administrator prompt. It adds Start-menu and desktop shortcuts and an uninstaller, and opens `.sqlite` / `.sqlite3` /
+`.db3` files with RustDB Studio. Settings, connections, snippets and AI chats live in your user profile, so they survive
+updates and reinstalls. For a new version, bump `version` in `Cargo.toml` and run the packager again; installing it
+over the old one updates in place. The icon is drawn by `assets/make_icon.py`.
