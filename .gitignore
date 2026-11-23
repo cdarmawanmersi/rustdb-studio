@@ -1,0 +1,8 @@
+/target/
+/shots/
+# local test logs
+/berr*.txt
+/err*.txt
+/perr*.txt
+/out*.txt
+/dbg.txt
