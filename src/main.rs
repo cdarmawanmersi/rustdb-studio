@@ -6,6 +6,7 @@ mod db;
 mod er;
 mod export;
 mod plan;
+mod ux;
 mod format;
 
 use db::{ColumnInfo, Conn, ConnConfig, Kind, QueryResult};
@@ -18,10 +19,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 const APP_NAME: &str = "RustDB Studio";
-const ACCENT: Color32 = Color32::from_rgb(222, 165, 60);
-const NULL_COLOR: Color32 = Color32::from_rgb(130, 130, 140);
-const ERR_COLOR: Color32 = Color32::from_rgb(230, 100, 100);
-const OK_COLOR: Color32 = Color32::from_rgb(110, 190, 110);
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
@@ -70,6 +67,12 @@ struct Saved {
     /// Saved query snippets: (name, SQL).
     #[serde(default)]
     snippets: Vec<(String, String)>,
+    #[serde(default = "yes")]
+    dark: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 struct ConnEntry {
@@ -413,6 +416,14 @@ struct App {
     show_viewer: bool,
     viewer_pretty: bool,
     viewer_wrap: bool,
+    dark: bool,
+    show_shortcuts: bool,
+    /// Command palette (Ctrl+K): open, typed text, highlighted entry.
+    palette: Option<(String, usize)>,
+    /// Last status text, to turn new status messages into pop-ups.
+    last_status: String,
+    /// Queries whose tab was closed while running; their connections come back here.
+    orphans: Vec<Running>,
 }
 
 #[derive(PartialEq)]
@@ -541,13 +552,10 @@ ORDER BY revenue DESC;\n";
 
 impl App {
     fn new(cc: &eframe::CreationContext, shot: Option<PathBuf>) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.selection.bg_fill = Color32::from_rgb(70, 95, 140);
-        visuals.hyperlink_color = ACCENT;
-        cc.egui_ctx.set_visuals(visuals);
-
         let saved: Option<Saved> =
             if shot.is_none() { cc.storage.and_then(|s| eframe::get_value(s, "state")) } else { None };
+        let dark = saved.as_ref().is_none_or(|s| s.dark);
+        ux::apply(&cc.egui_ctx, dark);
         let mut app = App {
             conns: vec![],
             next_id: 1,
@@ -575,6 +583,11 @@ impl App {
             show_viewer: false,
             viewer_pretty: true,
             viewer_wrap: true,
+            dark,
+            show_shortcuts: false,
+            palette: None,
+            last_status: "Ready".into(),
+            orphans: vec![],
         };
         match saved {
             Some(s) if !s.conns.is_empty() || !s.scripts.is_empty() => {
@@ -789,7 +802,13 @@ impl App {
             },
             Action::CloseTab(i) => {
                 if i < self.tabs.len() {
-                    self.tabs.remove(i);
+                    // A query still running in this tab: stop it, and collect its connection when it ends.
+                    if let Tab::Sql(t) = self.tabs.remove(i) {
+                        if let Some(r) = t.running {
+                            r.cancel.cancel();
+                            self.orphans.push(r);
+                        }
+                    }
                     if self.active >= self.tabs.len() {
                         self.active = self.tabs.len().saturating_sub(1);
                     }
@@ -1104,18 +1123,18 @@ fn fmt_dur(ms: f64) -> String {
 /// Green when fast, amber when noticeable, red when slow.
 fn dur_color(ms: f64) -> Color32 {
     if ms < 1000.0 {
-        OK_COLOR
+        ux::ok()
     } else if ms < 5000.0 {
-        ACCENT
+        ux::accent()
     } else {
-        ERR_COLOR
+        ux::err()
     }
 }
 
 fn env_color(env: db::Env) -> Color32 {
     match env {
-        db::Env::Development => OK_COLOR,
-        db::Env::Test => ACCENT,
+        db::Env::Development => ux::ok(),
+        db::Env::Test => ux::accent(),
         db::Env::Production => Color32::from_rgb(235, 80, 80),
     }
 }
@@ -1162,7 +1181,14 @@ impl eframe::App for App {
         eframe::set_value(
             storage,
             "state",
-            &Saved { conns, scripts, max_rows: self.max_rows, next_id: self.next_id, snippets: self.snippets.clone() },
+            &Saved {
+                conns,
+                scripts,
+                max_rows: self.max_rows,
+                next_id: self.next_id,
+                snippets: self.snippets.clone(),
+                dark: self.dark,
+            },
         );
     }
 
@@ -1178,16 +1204,42 @@ impl eframe::App for App {
                 }
             }
         }
+        // Give back connections of queries whose tab was closed.
+        let conns = &mut self.conns;
+        self.orphans.retain(|r| {
+            let got = match r.rx.try_recv() {
+                Ok((conn, _)) => Some(Some(conn)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+            };
+            let Some(conn) = got else { return true };
+            if let Some(c) = conns.iter_mut().find(|c| c.id == r.conn_id) {
+                c.busy = false;
+                match conn {
+                    Some(conn) if c.schemas.is_some() => c.live = Some(conn),
+                    Some(_) => {}
+                    None => c.schemas = None,
+                }
+            }
+            false
+        });
+        if !self.orphans.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
         let mut actions = vec![];
+        self.global_keys(&ctx, &mut actions);
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui, &mut actions));
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let live = self.conns.iter().filter(|c| c.live.is_some()).count();
-                ui.label(RichText::new(format!("● {live} connected")).color(if live > 0 { OK_COLOR } else { NULL_COLOR }));
+                ui.label(RichText::new(format!("● {live} connected")).color(if live > 0 { ux::ok() } else { ux::muted() }));
                 ui.separator();
-                ui.label(&self.status);
+                ui.add(egui::Label::new(&self.status).truncate());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("⌨ F1").on_hover_text("Keyboard shortcuts").clicked() {
+                        self.show_shortcuts = true;
+                    }
                     ui.label(RichText::new(format!("Fetch size: {}", self.max_rows)).weak());
                     if let Some(ms) = self.last_ms {
                         ui.separator();
@@ -1216,10 +1268,20 @@ impl eframe::App for App {
         self.snippet_window(&ctx);
 
         self.dialogs(&ctx, &mut actions);
+        self.shortcuts_window(&ctx);
+        self.command_palette(&ctx, &mut actions);
         self.exit_guard(ui);
         for a in actions {
             self.apply(a);
         }
+        // New status messages also pop up briefly in the corner.
+        if self.status != self.last_status {
+            self.last_status = self.status.clone();
+            if !self.status.is_empty() && self.shot.is_none() {
+                ux::notify(self.status.clone(), ux::looks_like_error(&self.status));
+            }
+        }
+        ux::draw_toasts(&ctx);
     }
 }
 
@@ -1248,15 +1310,15 @@ impl App {
             ui.heading("Uncommitted changes");
             ui.label("These connections have changes that are not committed yet:");
             for (_, name, n) in &open {
-                ui.label(RichText::new(format!("● {name}: {n} pending change(s)")).color(ACCENT));
+                ui.label(RichText::new(format!("● {name}: {n} pending change(s)")).color(ux::accent()));
             }
             ui.label("If you close without committing, the database throws them away.");
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui.button(RichText::new("✔ Commit all and close").color(OK_COLOR)).clicked() {
+                if ui.button(RichText::new("✔ Commit all and close").color(ux::ok())).clicked() {
                     choice = Some(Some(true));
                 }
-                if ui.button(RichText::new("↩ Roll back all and close").color(ERR_COLOR)).clicked() {
+                if ui.button(RichText::new("↩ Roll back all and close").color(ux::err())).clicked() {
                     choice = Some(Some(false));
                 }
                 if ui.button("Cancel").clicked() {
@@ -1339,13 +1401,17 @@ impl App {
 
     fn menu_bar(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         let cur_conn = self.current_conn();
+        let item = |text: &str, keys: &str| egui::Button::new(text).shortcut_text(keys);
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
-                if ui.button("➕ New connection…").clicked() {
+                if ui.add(item("➕ New connection…", "")).clicked() {
                     actions.push(Action::NewConn);
                 }
-                if ui.button("📝 New SQL script").clicked() {
+                if ui.add(item("📝 New SQL script", "Ctrl+T")).clicked() {
                     actions.push(Action::NewSql(cur_conn, String::new(), false));
+                }
+                if ui.add_enabled(!self.tabs.is_empty(), item("✖ Close tab", "Ctrl+W")).clicked() {
+                    actions.push(Action::CloseTab(self.active));
                 }
                 ui.separator();
                 if ui.button("Exit").clicked() {
@@ -1387,24 +1453,74 @@ impl App {
                     ui.add(egui::DragValue::new(&mut self.max_rows).range(10..=100_000).speed(10));
                 });
             });
-            ui.menu_button("Window", |ui| {
-                ui.checkbox(&mut self.show_history, "Query history");
+            ui.menu_button("View", |ui| {
+                let mut dark = self.dark;
+                ui.horizontal(|ui| {
+                    ui.label("Theme");
+                    ui.selectable_value(&mut dark, true, "🌙 Dark");
+                    ui.selectable_value(&mut dark, false, "☀ Light");
+                });
+                if dark != self.dark {
+                    self.set_theme(ui.ctx(), dark);
+                }
+                ui.separator();
+                ui.checkbox(&mut self.ai.open, "🤖 AI Assistant");
+                ui.checkbox(&mut self.show_history, "🕘 Query history");
+                ui.checkbox(&mut self.show_viewer, "🔍 Value viewer");
+                ui.checkbox(&mut self.show_snippets, "⭐ Snippets in the left panel");
+                ui.separator();
+                let zoom = ui.ctx().zoom_factor();
+                ui.horizontal(|ui| {
+                    ui.label(format!("Zoom {:.0}%", zoom * 100.0));
+                    if ui.small_button("−").on_hover_text("Ctrl + minus").clicked() {
+                        ui.ctx().set_zoom_factor((zoom - 0.1).max(0.5));
+                    }
+                    if ui.small_button("+").on_hover_text("Ctrl + plus").clicked() {
+                        ui.ctx().set_zoom_factor((zoom + 0.1).min(3.0));
+                    }
+                    if ui.small_button("100%").clicked() {
+                        ui.ctx().set_zoom_factor(1.0);
+                    }
+                });
             });
             ui.menu_button("Help", |ui| {
+                if ui.add(item("⌨ Keyboard shortcuts", "F1")).clicked() {
+                    self.show_shortcuts = true;
+                }
+                if ui.add(item("🔎 Command palette", "Ctrl+K")).clicked() {
+                    self.palette = Some((String::new(), 0));
+                }
+                ui.separator();
                 if ui.button("About").clicked() {
                     self.show_about = true;
                 }
             });
-            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let icon = if self.dark { "☀" } else { "🌙" };
+                if ui.button(icon).on_hover_text("Switch light / dark theme").clicked() {
+                    let d = !self.dark;
+                    self.set_theme(ui.ctx(), d);
+                }
+                let search = egui::Button::new(RichText::new("🔎  Search tables, snippets, commands…   Ctrl+K").weak())
+                    .min_size(egui::vec2(300.0, 0.0));
+                if ui.add(search).clicked() {
+                    self.palette = Some((String::new(), 0));
+                }
+            });
+        });
+        ui.add_space(2.0);
+        // Toolbar: grouped actions on the left, the open tab's connection on the right.
+        ui.horizontal(|ui| {
             if ui.button("➕ Connection").on_hover_text("New database connection").clicked() {
                 actions.push(Action::NewConn);
             }
-            if ui.button("📝 SQL").on_hover_text("Open a new SQL editor").clicked() {
+            if ui.button("📝 New script").on_hover_text("Open a new SQL editor (Ctrl+T)").clicked() {
                 actions.push(Action::NewSql(cur_conn, String::new(), false));
             }
-            if ui.add_enabled(cur_conn.is_some(), egui::Button::new("🔄 Refresh")).clicked() {
+            if ui.add_enabled(cur_conn.is_some(), egui::Button::new("🔄 Refresh")).on_hover_text("Reload tables and columns").clicked() {
                 actions.push(Action::Refresh(cur_conn.unwrap_or(0)));
             }
+            ui.separator();
             if ui
                 .selectable_label(self.ai.open, "🤖 AI Assistant")
                 .on_hover_text("Chat with your local Claude Code about your data and queries")
@@ -1412,48 +1528,116 @@ impl App {
             {
                 self.ai.open = !self.ai.open;
             }
-            if ui.button("🕘 History").clicked() {
+            if ui.selectable_label(self.show_history, "🕘 History").clicked() {
                 self.show_history = !self.show_history;
+            }
+            if ui.selectable_label(self.show_viewer, "🔍 Value").on_hover_text("Value viewer for the selected cell").clicked() {
+                self.show_viewer = !self.show_viewer;
             }
             // Transaction controls for the connection of the open tab.
             if let Some(c) = cur_conn.and_then(|id| self.conns.iter().find(|c| c.id == id)) {
-                ui.separator();
-                env_badge(ui, c.cfg.env);
-                ui.label(RichText::new(&c.cfg.name).weak());
+              ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Right to left: Rollback, Commit, pending, modes, name, badge.
                 let id = c.id;
+                if c.tx_open {
+                    let enabled = !c.busy;
+                    if ui.add_enabled(enabled, egui::Button::new(RichText::new("↩ Rollback").color(ux::err()))).clicked() {
+                        actions.push(Action::EndTx(id, false));
+                    }
+                    if ui.add_enabled(enabled, egui::Button::new(RichText::new("✔ Commit").color(ux::ok()))).clicked() {
+                        actions.push(Action::EndTx(id, true));
+                    }
+                    ui.label(RichText::new(format!("● {} pending", c.tx_count)).strong().color(ux::accent()))
+                        .on_hover_text("Changes made in this transaction are not saved until you commit");
+                }
                 let locked = c.tx_open || c.busy;
                 ui.add_enabled_ui(!locked, |ui| {
                     if ui
-                        .selectable_label(c.auto_commit, "⚡ Auto-commit")
-                        .on_hover_text("Every statement is saved to the database immediately")
-                        .on_disabled_hover_text("Commit or roll back first")
-                        .clicked()
-                    {
-                        actions.push(Action::SetAutoCommit(id, true));
-                    }
-                    if ui
-                        .selectable_label(!c.auto_commit, "🔒 Manual commit")
-                        .on_hover_text("Changes stay in a transaction until you press Commit (or Rollback)")
+                        .selectable_label(!c.auto_commit, "🔒 Manual")
+                        .on_hover_text("Manual commit: changes stay in a transaction until you press Commit (or Rollback)")
                         .on_disabled_hover_text("Commit or roll back first")
                         .clicked()
                     {
                         actions.push(Action::SetAutoCommit(id, false));
                     }
+                    if ui
+                        .selectable_label(c.auto_commit, "⚡ Auto")
+                        .on_hover_text("Auto-commit: every statement is saved to the database immediately")
+                        .on_disabled_hover_text("Commit or roll back first")
+                        .clicked()
+                    {
+                        actions.push(Action::SetAutoCommit(id, true));
+                    }
                 });
-                if c.tx_open {
-                    ui.label(RichText::new(format!("● {} pending", c.tx_count)).strong().color(ACCENT))
-                        .on_hover_text("Changes made in this transaction are not saved until you commit");
-                    let enabled = !c.busy;
-                    if ui.add_enabled(enabled, egui::Button::new(RichText::new("✔ Commit").color(OK_COLOR))).clicked() {
-                        actions.push(Action::EndTx(id, true));
-                    }
-                    if ui.add_enabled(enabled, egui::Button::new(RichText::new("↩ Rollback").color(ERR_COLOR))).clicked() {
-                        actions.push(Action::EndTx(id, false));
-                    }
-                }
+                ui.label(RichText::new(&c.cfg.name).strong());
+                env_badge(ui, c.cfg.env);
+              });
             }
         });
     }
+
+    /// Shown when no tab is open: quick actions, connections and tips.
+    fn welcome(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height().min(900.0) * 0.08 + 20.0);
+                ui.label(RichText::new("🗄").size(46.0));
+                ui.label(RichText::new(APP_NAME).size(28.0).strong());
+                ui.label(RichText::new("Explore, query and edit your databases").weak());
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    // Centre the three buttons.
+                    let w = 3.0 * 190.0 + 16.0;
+                    ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                    let big = |t: &str| egui::Button::new(RichText::new(t).size(15.0)).min_size(egui::vec2(190.0, 44.0));
+                    if ui.add(big("➕  New connection")).clicked() {
+                        actions.push(Action::NewConn);
+                    }
+                    if ui.add_enabled(!self.conns.is_empty(), big("📝  New SQL script")).clicked() {
+                        actions.push(Action::NewSql(self.current_conn(), String::new(), false));
+                    }
+                    if ui.add(big("🔎  Search  (Ctrl+K)")).clicked() {
+                        self.palette = Some((String::new(), 0));
+                    }
+                });
+                ui.add_space(24.0);
+                if !self.conns.is_empty() {
+                    ui.label(RichText::new("Your connections").strong());
+                    ui.add_space(4.0);
+                    for c in &self.conns {
+                        egui::Frame::group(ui.style()).inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+                            ui.set_width(520.0);
+                            ui.horizontal(|ui| {
+                                env_badge(ui, c.cfg.env);
+                                ui.label(RichText::new(&c.cfg.name).strong());
+                                ui.label(RichText::new(c.cfg.kind.label()).weak().small());
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button("📝 New script").clicked() {
+                                        actions.push(Action::NewSql(Some(c.id), String::new(), false));
+                                    }
+                                });
+                            });
+                        });
+                    }
+                    ui.add_space(20.0);
+                }
+                ui.label(RichText::new("Tips").strong());
+                for (keys, what) in SHORTCUTS.iter().take(6) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(((ui.available_width() - 420.0) / 2.0).max(0.0));
+                        ui.add_sized([150.0, 18.0], egui::Label::new(RichText::new(*keys).monospace().color(ux::accent())));
+                        ui.label(RichText::new(*what).weak());
+                    });
+                }
+            });
+        });
+    }
+
+    fn set_theme(&mut self, ctx: &egui::Context, dark: bool) {
+        self.dark = dark;
+        ux::apply(ctx, dark);
+    }
+
 
     fn current_conn(&self) -> Option<u64> {
         self.tabs.get(self.active).and_then(Tab::conn).or(self.conns.first().map(|c| c.id))
@@ -1498,13 +1682,12 @@ impl App {
 
     fn editor_area(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         if self.tabs.is_empty() {
-            ui.centered_and_justified(|ui| {
-                ui.label(RichText::new("Open a table from the navigator, or start a new SQL script (📝 SQL).").weak());
-            });
+            self.welcome(ui, actions);
             return;
         }
         egui::ScrollArea::horizontal().id_salt("tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
                 for i in 0..self.tabs.len() {
                     let title = self.tabs[i].title(&self.conns);
                     // Tabs on Test / Production connections take that connection's colour.
@@ -1516,14 +1699,27 @@ impl App {
                         }
                         _ => RichText::new(title),
                     };
-                    let resp = ui.selectable_label(self.active == i, title);
+                    // A real tab: rounded top, accent line under the active one, quiet × to close.
+                    let active = self.active == i;
+                    let top = egui::CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 };
+                    let resp = ui.add(egui::Button::selectable(active, title).corner_radius(top).min_size(egui::vec2(0.0, 28.0)));
+                    if active {
+                        let r = resp.rect;
+                        ui.painter().line_segment([r.left_bottom(), r.right_bottom()], egui::Stroke::new(2.5, ux::accent()));
+                    }
                     if resp.clicked() {
                         self.active = i;
                     }
-                    if resp.middle_clicked() || ui.small_button("✖").on_hover_text("Close").clicked() {
+                    let close = ui
+                        .add(egui::Button::new(RichText::new("×").size(15.0).color(ux::muted())).frame(false))
+                        .on_hover_text("Close (Ctrl+W, or middle-click the tab)");
+                    if resp.middle_clicked() || close.clicked() {
                         actions.push(Action::CloseTab(i));
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
+                }
+                if ui.add(egui::Button::new(RichText::new("➕").size(13.0)).frame(false)).on_hover_text("New SQL script (Ctrl+T)").clicked() {
+                    actions.push(Action::NewSql(self.current_conn(), String::new(), false));
                 }
             });
         });
@@ -1580,8 +1776,8 @@ impl App {
                 if let Some(t) = &d.test {
                     ui.add_space(4.0);
                     match t {
-                        Ok(m) => ui.colored_label(OK_COLOR, m),
-                        Err(e) => ui.colored_label(ERR_COLOR, e),
+                        Ok(m) => ui.colored_label(ux::ok(), m),
+                        Err(e) => ui.colored_label(ux::err(), e),
                     };
                 }
                 ui.separator();
@@ -1640,9 +1836,9 @@ impl App {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     for h in self.history.iter().rev() {
                         ui.horizontal(|ui| {
-                            ui.colored_label(if h.ok { OK_COLOR } else { ERR_COLOR }, if h.ok { "✔" } else { "✖" });
+                            ui.colored_label(if h.ok { ux::ok() } else { ux::err() }, if h.ok { "✔" } else { "✖" });
                             ui.label(RichText::new(fmt_dur(h.ms)).weak());
-                            ui.label(RichText::new(&h.conn).color(ACCENT));
+                            ui.label(RichText::new(&h.conn).color(ux::accent()));
                             let one_line: String = h.sql.split_whitespace().collect::<Vec<_>>().join(" ");
                             if ui.link(RichText::new(one_line).monospace()).on_hover_text("Open in a new SQL editor").clicked() {
                                 let id = self.conns.iter().find(|c| c.cfg.name == h.conn).map(|c| c.id);
@@ -1708,7 +1904,7 @@ fn connection_form(ui: &mut egui::Ui, cfg: &mut ConnConfig) {
         ui.end_row();
         if cfg.env == db::Env::Production && cfg.auto_commit {
             ui.label("");
-            ui.colored_label(ACCENT, "⚠ Production with auto-commit: every change is saved immediately.");
+            ui.colored_label(ux::accent(), "⚠ Production with auto-commit: every change is saved immediately.");
             ui.end_row();
         }
         if cfg.kind == Kind::Sqlite {
@@ -1780,7 +1976,7 @@ fn conn_tree(ui: &mut egui::Ui, c: &mut ConnEntry, filter: &str, actions: &mut V
                 c.connect();
             }
             if let Some(e) = &c.error {
-                ui.colored_label(ERR_COLOR, e);
+                ui.colored_label(ux::err(), e);
                 ui.horizontal(|ui| {
                     if ui.small_button("Connect").clicked() {
                         c.error = None;
@@ -1869,7 +2065,7 @@ fn schema_body(ui: &mut egui::Ui, c: &mut ConnEntry, schema: &str, filter: &str,
                 c.tables.insert(schema.to_string(), t);
             }
             Err(e) => {
-                ui.colored_label(ERR_COLOR, e);
+                ui.colored_label(ux::err(), e);
                 return;
             }
         }
@@ -1945,6 +2141,7 @@ fn sql_layout(text: &str) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
     let font = egui::FontId::monospace(14.0);
     let mut job = LayoutJob::default();
+    let syn = ux::syntax();
     let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -1954,7 +2151,7 @@ fn sql_layout(text: &str) -> egui::text::LayoutJob {
                 while i < b.len() && b[i] != b'\n' {
                     i += 1;
                 }
-                Color32::from_rgb(110, 150, 110)
+                syn[4]
             }
             q @ (b'\'' | b'"' | b'`') => {
                 i += 1;
@@ -1962,25 +2159,25 @@ fn sql_layout(text: &str) -> egui::text::LayoutJob {
                     i += 1;
                 }
                 i = (i + 1).min(b.len());
-                if q == b'\'' { Color32::from_rgb(220, 160, 110) } else { Color32::from_rgb(150, 200, 230) }
+                if q == b'\'' { syn[1] } else { syn[2] }
             }
             ch if ch.is_ascii_digit() => {
                 while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
                     i += 1;
                 }
-                Color32::from_rgb(180, 210, 150)
+                syn[3]
             }
             ch if ch.is_ascii_alphabetic() || ch == b'_' => {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                     i += 1;
                 }
                 let w = text[start..i].to_ascii_uppercase();
-                if KEYWORDS.contains(&w.as_str()) { Color32::from_rgb(110, 160, 240) } else { Color32::from_rgb(220, 220, 220) }
+                if KEYWORDS.contains(&w.as_str()) { syn[0] } else { syn[5] }
             }
             _ => {
                 // Advance one whole UTF-8 character.
                 i += text[i..].chars().next().map_or(1, char::len_utf8);
-                Color32::from_rgb(200, 200, 200)
+                syn[5]
             }
         };
         job.append(&text[start..i], 0.0, TextFormat { font_id: font.clone(), color, ..Default::default() });
@@ -2095,7 +2292,7 @@ fn sql_editor(
                 ui.heading("Run on Production?");
             });
             ui.label(format!("These statements may change data or structure on \"{name}\":"));
-            egui::Frame::new().fill(Color32::from_rgb(12, 12, 14)).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
+            egui::Frame::new().fill(ux::code_bg()).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
                 egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
                     for s in stmts.iter().filter(|s| !db::is_read_only(s)).take(10) {
                         let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2109,7 +2306,7 @@ fn sql_editor(
                 } else {
                     "Auto-commit is on: changes are saved immediately and can't be rolled back."
                 })
-                .color(if manual { OK_COLOR } else { ACCENT }),
+                .color(if manual { ux::ok() } else { ux::accent() }),
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -2244,10 +2441,10 @@ fn sql_editor(
                     ui.set_min_width(240.0);
                     for (i, (word, kind)) in ac.items.iter().enumerate() {
                         let color = match *kind {
-                            "table" | "view" => ACCENT,
-                            "column" => Color32::from_rgb(150, 200, 230),
-                            "schema" => OK_COLOR,
-                            _ => Color32::from_rgb(110, 160, 240),
+                            "table" | "view" => ux::accent(),
+                            "column" => ux::info(),
+                            "schema" => ux::ok(),
+                            _ => ux::syntax()[0],
                         };
                         let resp = ui
                             .horizontal(|ui| {
@@ -2466,7 +2663,7 @@ fn results_panel(
     } else if t.show_log || t.results.is_empty() {
         egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             for (ok, line) in &t.log {
-                ui.colored_label(if *ok { Color32::from_rgb(190, 190, 190) } else { ERR_COLOR }, line);
+                ui.colored_label(if *ok { ui.visuals().text_color() } else { ux::err() }, line);
             }
         });
     } else if let Some((_, g)) = t.results.get_mut(t.active) {
@@ -2492,43 +2689,47 @@ fn export_menu(ui: &mut egui::Ui, g: &Grid, kind: Kind, table: &str) {
         let save = |ext: &str, label: &str| {
             rfd::FileDialog::new().add_filter(label, &[ext]).set_file_name(format!("export.{ext}")).save_file()
         };
-        let mut msg = None;
+        let n = g.res.rows.len();
+        // Tell the person how it went with a pop-up (the menu itself closes).
+        let report = |r: Result<(), String>, p: &std::path::Path| match r {
+            Ok(()) => ux::notify(format!("Exported {n} rows to {}", p.file_name().map_or_else(|| p.display().to_string(), |f| f.to_string_lossy().into())), false),
+            Err(e) => ux::notify(format!("Export failed: {e}"), true),
+        };
+        let write = |p: &std::path::Path, s: String| std::fs::write(p, s).map_err(|e| e.to_string());
         if ui.button("CSV (.csv)").clicked() {
             if let Some(p) = save("csv", "CSV") {
-                msg = std::fs::write(p, g.to_csv()).err().map(|e| e.to_string());
+                report(write(&p, g.to_csv()), &p);
             }
             ui.close();
         }
         if ui.button("Excel (.xlsx)").clicked() {
             if let Some(p) = save("xlsx", "Excel") {
-                msg = export::to_xlsx(&g.res.columns, &grid_rows(g), &p).err();
+                report(export::to_xlsx(&g.res.columns, &grid_rows(g), &p), &p);
             }
             ui.close();
         }
         if ui.button("JSON (.json)").clicked() {
             if let Some(p) = save("json", "JSON") {
-                msg = std::fs::write(p, export::to_json(&g.res.columns, &grid_rows(g))).err().map(|e| e.to_string());
+                report(write(&p, export::to_json(&g.res.columns, &grid_rows(g))), &p);
             }
             ui.close();
         }
         if ui.button("SQL INSERT statements (.sql)").clicked() {
             if let Some(p) = save("sql", "SQL") {
-                let sql = export::to_inserts(&g.res.columns, &grid_rows(g), kind, table);
-                msg = std::fs::write(p, sql).err().map(|e| e.to_string());
+                report(write(&p, export::to_inserts(&g.res.columns, &grid_rows(g), kind, table)), &p);
             }
             ui.close();
         }
         ui.separator();
         if ui.button("📋 Copy as INSERT statements").clicked() {
             ui.ctx().copy_text(export::to_inserts(&g.res.columns, &grid_rows(g), kind, table));
+            ux::notify(format!("Copied {n} rows as INSERT statements"), false);
             ui.close();
         }
         if ui.button("📋 Copy as JSON").clicked() {
             ui.ctx().copy_text(export::to_json(&g.res.columns, &grid_rows(g)));
+            ux::notify(format!("Copied {n} rows as JSON"), false);
             ui.close();
-        }
-        if let Some(e) = msg {
-            ui.colored_label(ERR_COLOR, format!("Export failed: {e}"));
         }
         ui.label(RichText::new(format!("{} rows as shown (sort and unsaved edits included)", g.res.rows.len())).weak().small());
     });
@@ -2549,10 +2750,10 @@ fn plan_ui(ui: &mut egui::Ui, p: &PlanView) {
                 // Bar: how much of the whole this step costs.
                 if bars {
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(110.0, 12.0), Sense::hover());
-                    ui.painter().rect_filled(rect, 3.0, Color32::from_rgb(45, 45, 52));
+                    ui.painter().rect_filled(rect, 3.0, ui.visuals().widgets.inactive.bg_fill);
                     if let Some(v) = value {
                         let f = (v / max).clamp(0.0, 1.0) as f32;
-                        let color = if f > 0.66 { ERR_COLOR } else if f > 0.33 { ACCENT } else { OK_COLOR };
+                        let color = if f > 0.66 { ux::err() } else if f > 0.33 { ux::accent() } else { ux::ok() };
                         let mut bar = rect;
                         bar.set_width((rect.width() * f).max(2.0));
                         ui.painter().rect_filled(bar, 3.0, color);
@@ -2563,7 +2764,7 @@ fn plan_ui(ui: &mut egui::Ui, p: &PlanView) {
                 let l = n.label.to_ascii_uppercase();
                 let full_scan = l.starts_with("SEQ SCAN") || l.starts_with("FULL TABLE SCAN") || (l.starts_with("SCAN ") && !l.contains("INDEX"));
                 if full_scan {
-                    ui.label(RichText::new("⚠ reads the whole table").small().color(ACCENT))
+                    ui.label(RichText::new("⚠ reads the whole table").small().color(ux::accent()))
                         .on_hover_text("Fine for small tables; on big ones an index on the filtered columns usually helps");
                 }
                 let mut facts = vec![];
@@ -2583,7 +2784,7 @@ fn plan_ui(ui: &mut egui::Ui, p: &PlanView) {
             for d in &n.detail {
                 ui.horizontal(|ui| {
                     ui.add_space(depth as f32 * 22.0 + if bars { 140.0 } else { 24.0 });
-                    ui.label(RichText::new(d).monospace().small().color(Color32::from_rgb(150, 200, 230)));
+                    ui.label(RichText::new(d).monospace().small().color(ux::info()));
                 });
             }
             for c in &n.children {
@@ -2696,13 +2897,21 @@ fn grid_ui(ui: &mut egui::Ui, g: &mut Grid, editable: bool, id: impl std::hash::
                             return;
                         }
                         let text = match g.value(r, c) {
-                            None => RichText::new("[NULL]").italics().color(NULL_COLOR),
+                            None => RichText::new("[NULL]").italics().color(ux::muted()),
                             Some(s) => RichText::new(
                                 s.chars().take(300).map(|ch| if ch == '\n' { '⏎' } else { ch }).collect::<String>(),
                             ),
                         };
-                        let text = if deleted { text.strikethrough().color(ERR_COLOR) } else { text };
-                        ui.add(egui::Label::new(text).truncate().selectable(false));
+                        let text = if deleted { text.strikethrough().color(ux::err()) } else { text };
+                        // Numbers line up on the right, like in a spreadsheet.
+                        let numeric = g.value(r, c).as_deref().is_some_and(|s| !s.is_empty() && s.len() < 40 && s.parse::<f64>().is_ok());
+                        if numeric {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(text).truncate().selectable(false));
+                            });
+                        } else {
+                            ui.add(egui::Label::new(text).truncate().selectable(false));
+                        }
                     });
                     if changed || inserted {
                         overlays.push((rect, false));
@@ -2749,7 +2958,7 @@ fn grid_ui(ui: &mut egui::Ui, g: &mut Grid, editable: bool, id: impl std::hash::
         let painter = ui.painter().clone();
         for (rect, outline) in overlays {
             if outline {
-                painter.rect_stroke(rect.shrink(1.0), 0.0, egui::Stroke::new(1.5, ACCENT), egui::StrokeKind::Inside);
+                painter.rect_stroke(rect.shrink(1.0), 0.0, egui::Stroke::new(1.5, ux::accent()), egui::StrokeKind::Inside);
             } else {
                 painter.rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(222, 165, 60, 45));
             }
@@ -2810,7 +3019,7 @@ fn table_editor(ui: &mut egui::Ui, t: &mut TableTab, c: &mut ConnEntry, max_rows
         return;
     }
     if !c.connect() {
-        ui.colored_label(ERR_COLOR, c.error.clone().unwrap_or_default());
+        ui.colored_label(ux::err(), c.error.clone().unwrap_or_default());
         return;
     }
     // Manual commit (or a transaction the person opened): table edits join it instead of committing.
@@ -2827,7 +3036,7 @@ fn table_editor(ui: &mut egui::Ui, t: &mut TableTab, c: &mut ConnEntry, max_rows
     let editable = !t.view && !pk.is_empty();
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{} {}", if t.view { "👁" } else { "▦" }, q)).strong().color(ACCENT));
+        ui.label(RichText::new(format!("{} {}", if t.view { "👁" } else { "▦" }, q)).strong().color(ux::accent()));
         ui.label(RichText::new(c.cfg.name.as_str()).weak());
         ui.separator();
         ui.selectable_value(&mut t.sub, Sub::Properties, "Properties");
@@ -2899,7 +3108,7 @@ fn properties_ui(ui: &mut egui::Ui, cols: &[ColumnInfo]) {
                         ui.label(&col.name);
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(&col.data_type).color(Color32::from_rgb(150, 200, 230)));
+                        ui.label(RichText::new(&col.data_type).color(ux::info()));
                     });
                     row.col(|ui| {
                         ui.label(if col.nullable { "" } else { "✔" });
@@ -3041,7 +3250,7 @@ fn data_ui(
         }
     }
     if let Some(e) = &t.error {
-        ui.colored_label(ERR_COLOR, e);
+        ui.colored_label(ux::err(), e);
     }
     let Some(g) = t.grid.as_mut() else { return pending };
     let truncated = g.res.truncated;
@@ -3177,6 +3386,207 @@ fn save_changes(
     Ok(stmts.len())
 }
 
+// ---------------------------------------------------------------- shortcuts & command palette
+
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+K", "Command palette: find tables, snippets, tabs and commands"),
+    ("Ctrl+Enter", "Run the statement under the cursor"),
+    ("Alt+X", "Run the whole script"),
+    ("Ctrl+Shift+F", "Format the SQL"),
+    ("Ctrl+Space", "Suggestions (autocomplete)"),
+    ("Ctrl+T", "New SQL script"),
+    ("Ctrl+W", "Close the current tab"),
+    ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
+    ("Ctrl+C", "Copy the selected cell"),
+    ("Ctrl + / Ctrl −", "Zoom in / out"),
+    ("F1", "This list"),
+];
+
+/// What a palette entry does when chosen.
+enum PaletteAct {
+    Do(Action),
+    Tab(usize),
+    Ai,
+    History,
+    Shortcuts,
+    Theme,
+    Viewer,
+    Snippets,
+}
+
+impl App {
+    fn global_keys(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let k = |m: Modifiers, key: Key| ctx.input_mut(|i| i.consume_key(m, key));
+        if k(Modifiers::CTRL, Key::K) {
+            self.palette = if self.palette.is_some() { None } else { Some((String::new(), 0)) };
+        }
+        if k(Modifiers::NONE, Key::F1) {
+            self.show_shortcuts = !self.show_shortcuts;
+        }
+        if k(Modifiers::CTRL, Key::T) {
+            actions.push(Action::NewSql(self.current_conn(), String::new(), false));
+        }
+        if k(Modifiers::CTRL, Key::W) && !self.tabs.is_empty() {
+            actions.push(Action::CloseTab(self.active));
+        }
+        let n = self.tabs.len();
+        if n > 0 {
+            if k(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab) {
+                self.active = (self.active + n - 1) % n;
+            } else if k(Modifiers::CTRL, Key::Tab) {
+                self.active = (self.active + 1) % n;
+            }
+        }
+    }
+
+    fn shortcuts_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.show_shortcuts;
+        egui::Window::new("⌨ Keyboard shortcuts").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            egui::Grid::new("shortcuts").num_columns(2).spacing([24.0, 8.0]).striped(true).show(ui, |ui| {
+                for (keys, what) in SHORTCUTS {
+                    ui.label(RichText::new(*keys).monospace().strong().color(ux::accent()));
+                    ui.label(*what);
+                    ui.end_row();
+                }
+            });
+        });
+        self.show_shortcuts = open;
+    }
+
+    /// Everything the palette can jump to, filtered by what was typed.
+    fn palette_entries(&mut self, query: &str) -> Vec<(String, &'static str, PaletteAct)> {
+        let cur = self.current_conn();
+        let mut all: Vec<(String, &'static str, PaletteAct)> = vec![
+            ("New SQL script".into(), "Ctrl+T", PaletteAct::Do(Action::NewSql(cur, String::new(), false))),
+            ("New connection".into(), "", PaletteAct::Do(Action::NewConn)),
+            ("AI assistant".into(), "panel", PaletteAct::Ai),
+            ("Query history".into(), "window", PaletteAct::History),
+            ("Value viewer".into(), "window", PaletteAct::Viewer),
+            ("Snippets".into(), "left panel", PaletteAct::Snippets),
+            ("Switch light / dark theme".into(), "", PaletteAct::Theme),
+            ("Keyboard shortcuts".into(), "F1", PaletteAct::Shortcuts),
+        ];
+        for (i, t) in self.tabs.iter().enumerate() {
+            all.push((format!("Go to tab: {}", t.title(&self.conns)), "tab", PaletteAct::Tab(i)));
+        }
+        for c in &self.conns {
+            all.push((format!("New script on {}", c.cfg.name), "connection", PaletteAct::Do(Action::NewSql(Some(c.id), String::new(), false))));
+            if c.live.is_none() && !c.busy {
+                all.push((format!("Connect to {}", c.cfg.name), "connection", PaletteAct::Do(Action::Connect(c.id))));
+            }
+            for s in c.schemas.iter().flatten() {
+                all.push((format!("ER diagram: {s} ({})", c.cfg.name), "diagram", PaletteAct::Do(Action::OpenEr(c.id, s.clone()))));
+            }
+            for (schema, tables) in &c.tables {
+                for (t, view) in tables {
+                    let what = if *view { "view" } else { "table" };
+                    let label = if c.cfg.kind == Kind::Sqlite { t.clone() } else { format!("{schema}.{t}") };
+                    all.push((format!("{label}  ·  {}", c.cfg.name), what, PaletteAct::Do(Action::OpenTable(c.id, schema.clone(), t.clone(), *view))));
+                }
+            }
+        }
+        for (name, sql) in &self.snippets {
+            all.push((format!("⭐ {name}"), "snippet", PaletteAct::Do(Action::InsertSql(sql.clone()))));
+        }
+        let mut hits: Vec<(usize, (String, &'static str, PaletteAct))> =
+            all.into_iter().filter_map(|e| ux::matches(query, &e.0).map(|s| (s, e))).collect();
+        if !query.trim().is_empty() {
+            hits.sort_by_key(|h| h.0);
+        }
+        hits.into_iter().take(14).map(|h| h.1).collect()
+    }
+
+    fn command_palette(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let Some((query, _)) = self.palette.clone() else { return };
+        // Make sure table names of open connections are known, so they can be found.
+        for c in self.conns.iter_mut().filter(|c| c.live.is_some() && !c.busy) {
+            for s in c.schemas.clone().unwrap_or_default() {
+                if !c.tables.contains_key(&s) {
+                    if let Some(Ok(t)) = c.live.as_mut().map(|l| l.tables(&s)) {
+                        c.tables.insert(s, t);
+                    }
+                }
+            }
+        }
+        let entries = self.palette_entries(&query);
+        let Some((query, sel)) = self.palette.as_mut() else { return };
+        *sel = (*sel).min(entries.len().saturating_sub(1));
+        let mut chosen = None;
+        let mut close = false;
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            close = true;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) && !entries.is_empty() {
+            *sel = (*sel + 1) % entries.len();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) && !entries.is_empty() {
+            *sel = (*sel + entries.len() - 1) % entries.len();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) && !entries.is_empty() {
+            chosen = Some(*sel);
+        }
+        let area = egui::Area::new(egui::Id::NULL.with("command_palette"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 70.0))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).inner_margin(10.0).show(ui, |ui| {
+                    ui.set_width(560.0);
+                    let te = ui.add(
+                        egui::TextEdit::singleline(query)
+                            .hint_text("Type to search tables, snippets, tabs and commands…")
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Heading),
+                    );
+                    te.request_focus();
+                    ui.add_space(4.0);
+                    if entries.is_empty() {
+                        ui.label(RichText::new("Nothing matches.").weak());
+                    }
+                    for (i, (label, hint, _)) in entries.iter().enumerate() {
+                        let r = ui.add(
+                            egui::Button::selectable(i == *sel, label.as_str())
+                                .shortcut_text(RichText::new(*hint).weak().small())
+                                .min_size(egui::vec2(ui.available_width(), 26.0)),
+                        );
+                        if r.hovered() {
+                            *sel = i;
+                        }
+                        if r.clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("↑↓ move · Enter open · Esc close").weak().small());
+                });
+            });
+        // A click elsewhere closes it.
+        if ctx.input(|i| i.pointer.any_pressed()) && !area.response.contains_pointer() && chosen.is_none() {
+            close = true;
+        }
+        if let Some(i) = chosen {
+            close = true;
+            if let Some((_, _, act)) = entries.into_iter().nth(i) {
+                match act {
+                    PaletteAct::Do(a) => actions.push(a),
+                    PaletteAct::Tab(t) => self.active = t,
+                    PaletteAct::Ai => self.ai.open = !self.ai.open,
+                    PaletteAct::History => self.show_history = true,
+                    PaletteAct::Viewer => self.show_viewer = true,
+                    PaletteAct::Snippets => self.show_snippets = true,
+                    PaletteAct::Shortcuts => self.show_shortcuts = true,
+                    PaletteAct::Theme => {
+                        let d = !self.dark;
+                        self.set_theme(ctx, d);
+                    }
+                }
+            }
+        }
+        if close {
+            self.palette = None;
+        }
+    }
+}
+
 // ---------------------------------------------------------------- snippets & value viewer
 
 impl App {
@@ -3287,11 +3697,11 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(&col).strong());
                 match &value {
-                    None => ui.label(RichText::new("NULL").italics().color(NULL_COLOR)),
+                    None => ui.label(RichText::new("NULL").italics().color(ux::muted())),
                     Some(v) => ui.label(RichText::new(format!("{} characters", v.chars().count())).weak()),
                 };
                 if json.is_some() {
-                    ui.label(RichText::new("JSON").small().color(Color32::BLACK).background_color(ACCENT));
+                    ui.label(RichText::new("JSON").small().color(Color32::BLACK).background_color(ux::accent()));
                     ui.checkbox(pretty, "Pretty");
                 }
                 ui.checkbox(wrap, "Wrap");
@@ -3504,9 +3914,9 @@ impl App {
             }
             for (mi, m) in self.ai.msgs.iter().enumerate() {
                 let (fill, who) = match m.role {
-                    Role::User => (Color32::from_rgb(38, 52, 78), "You"),
-                    Role::Assistant => (Color32::from_rgb(34, 34, 38), "Claude"),
-                    Role::Error => (Color32::from_rgb(70, 30, 30), "Error"),
+                    Role::User => (ux::bubble_user(), "You"),
+                    Role::Assistant => (ux::bubble_ai(), "Claude"),
+                    Role::Error => (ux::bubble_err(), "Error"),
                 };
                 egui::Frame::new().fill(fill).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
                     ui.set_width(ui.available_width());
@@ -3526,7 +3936,7 @@ impl App {
                             ui.add(egui::Label::new(text.replace("**", "")).selectable(true).wrap());
                             continue;
                         }
-                        egui::Frame::new().fill(Color32::from_rgb(12, 12, 14)).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
+                        egui::Frame::new().fill(ux::code_bg()).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             if lang == "sql" || lang.is_empty() {
                                 ui.add(egui::Label::new(sql_layout(&text)).selectable(true).wrap());

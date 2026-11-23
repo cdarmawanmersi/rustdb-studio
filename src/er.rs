@@ -98,7 +98,8 @@ impl ErDiagram {
         });
         ui.separator();
         let mut view = self.view;
-        let frame = egui::Frame::new().fill(Color32::from_rgb(22, 22, 26));
+        let pal = crate::ux::er();
+        let frame = egui::Frame::new().fill(pal[0]);
         frame.show(ui, |ui| {
             egui::Scene::new().zoom_range(0.1..=2.5).show(ui, &mut view, |ui| {
                 let index: HashMap<&str, usize> = self.tables.iter().enumerate().map(|(i, t)| (t.name.as_str(), i)).collect();
@@ -113,7 +114,7 @@ impl ErDiagram {
                     let (Some(&a), Some(&b)) = (index.get(t.as_str()), index.get(rt.as_str())) else { continue };
                     let (ta, tb) = (&self.tables[a], &self.tables[b]);
                     let lit = hover.as_deref().is_some_and(|h| h == t || h == rt);
-                    let color = if lit { Color32::from_rgb(222, 165, 60) } else { Color32::from_rgb(110, 140, 190) };
+                    let color = if lit { crate::ux::accent() } else { pal[6] };
                     let stroke = Stroke::new(if lit { 2.5 } else { 1.4 }, color);
                     let (ra, rb) = (ta.rect(), tb.rect());
                     // Side by side: right edge to left edge. Stacked: both left edges, curving outwards.
@@ -143,24 +144,24 @@ impl ErDiagram {
                         open = Some(t.name.clone());
                     }
                     let lit = hover.as_deref() == Some(t.name.as_str());
-                    painter.rect_filled(r, 6.0, Color32::from_rgb(40, 40, 46));
+                    painter.rect_filled(r, 6.0, pal[1]);
                     let head = Rect::from_min_size(r.min, egui::vec2(W, HEAD));
-                    painter.rect_filled(head, egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, Color32::from_rgb(52, 78, 120));
+                    painter.rect_filled(head, egui::CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 }, pal[2]);
                     painter.rect_stroke(
                         r,
                         6.0,
-                        Stroke::new(if lit { 2.0 } else { 1.0 }, if lit { Color32::from_rgb(222, 165, 60) } else { Color32::from_rgb(70, 70, 80) }),
+                        Stroke::new(if lit { 2.0 } else { 1.0 }, if lit { crate::ux::accent() } else { pal[3] }),
                         egui::StrokeKind::Inside,
                     );
                     painter.text(head.left_center() + egui::vec2(8.0, 0.0), Align2::LEFT_CENTER, &t.name, FontId::proportional(14.0), Color32::WHITE);
                     for (k, (name, ty, pk, fk)) in t.cols.iter().enumerate() {
                         let y = r.top() + HEAD + ROW * (k as f32 + 0.5) + 3.0;
                         let mark = if *pk { "🔑" } else if *fk { "🔗" } else { "" };
-                        painter.text(egui::pos2(r.left() + 8.0, y), Align2::LEFT_CENTER, mark, FontId::proportional(11.0), Color32::from_rgb(222, 165, 60));
-                        let color = if *pk { Color32::from_rgb(240, 220, 170) } else { Color32::from_rgb(215, 215, 220) };
+                        painter.text(egui::pos2(r.left() + 8.0, y), Align2::LEFT_CENTER, mark, FontId::proportional(11.0), crate::ux::accent());
+                        let color = if *pk { crate::ux::accent() } else { pal[4] };
                         painter.text(egui::pos2(r.left() + 26.0, y), Align2::LEFT_CENTER, name, FontId::proportional(12.5), color);
                         let short: String = ty.chars().take(18).collect();
-                        painter.text(egui::pos2(r.right() - 8.0, y), Align2::RIGHT_CENTER, short, FontId::monospace(11.0), Color32::from_rgb(140, 170, 200));
+                        painter.text(egui::pos2(r.right() - 8.0, y), Align2::RIGHT_CENTER, short, FontId::monospace(11.0), pal[5]);
                     }
                 }
             });
