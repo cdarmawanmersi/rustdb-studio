@@ -43,3 +43,17 @@ administrator prompt. It adds Start-menu and desktop shortcuts and an uninstalle
 `.db3` files with RustDB Studio. Settings, connections, snippets and AI chats live in your user profile, so they survive
 updates and reinstalls. For a new version, bump `version` in `Cargo.toml` and run the packager again; installing it
 over the old one updates in place. The icon is drawn by `assets/make_icon.py`.
+
+## Publishing a release on GitHub
+
+Releases are built by GitHub itself (`.github/workflows/release.yml`): push a version tag and the installer appears
+under **Releases** a few minutes later.
+
+```sh
+# 1. set the new version in Cargo.toml, e.g. version = "0.2.0", and commit it
+git tag -a v0.2.0 -m "RustDB Studio 0.2.0"
+git push origin v0.2.0
+```
+
+Follow the build in the repository's **Actions** tab. The tag must match the `Cargo.toml` version (`v` + version),
+otherwise the build stops with a clear message.

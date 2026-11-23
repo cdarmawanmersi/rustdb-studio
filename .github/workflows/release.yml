@@ -1,0 +1,53 @@
+# Publishes a GitHub Release with the Windows installer whenever a version tag is pushed.
+#
+#   1. Set the new version in Cargo.toml (e.g. version = "0.2.0") and commit it.
+#   2. git tag -a v0.2.0 -m "RustDB Studio 0.2.0"
+#   3. git push origin v0.2.0
+#
+# GitHub then builds the installer and attaches it to a release named after the tag
+# (see the repository's "Actions" tab for progress, "Releases" for the result).
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # needed to create the release and upload the installer
+
+jobs:
+  windows-installer:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches the version in Cargo.toml
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ("v$v" -ne "${{ github.ref_name }}") {
+            Write-Error "Tag ${{ github.ref_name }} doesn't match version $v in Cargo.toml. Update Cargo.toml or use tag v$v."
+            exit 1
+          }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-packager
+        run: cargo install cargo-packager --locked
+
+      - name: Build the installer
+        run: cargo packager --release
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: RustDB Studio ${{ github.ref_name }}
+          files: dist/*-setup.exe
+          generate_release_notes: true
+          body: |
+            **Download:** `rustdb-studio_*_x64-setup.exe` below, then double-click it.
+            Installs for your user only (no administrator needed). Windows may show a SmartScreen
+            notice because the installer isn't code-signed yet: choose *More info → Run anyway*.
