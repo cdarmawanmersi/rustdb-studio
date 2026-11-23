@@ -38,16 +38,30 @@ jobs:
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
 
-      - name: Build the installer
+      - name: Build the installers (.exe and .msi)
         run: cargo packager --release
+
+      - name: Portable zip (runs without installing)
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}".TrimStart('v')
+          Compress-Archive -Path target/release/rustdb-studio.exe, README.md -DestinationPath "dist/rustdb-studio_${v}_x64-portable.zip"
 
       - name: Publish the release
         uses: softprops/action-gh-release@v2
         with:
           name: RustDB Studio ${{ github.ref_name }}
-          files: dist/*-setup.exe
+          files: |
+            dist/*-setup.exe
+            dist/*.msi
+            dist/*-portable.zip
           generate_release_notes: true
           body: |
-            **Download:** `rustdb-studio_*_x64-setup.exe` below, then double-click it.
-            Installs for your user only (no administrator needed). Windows may show a SmartScreen
-            notice because the installer isn't code-signed yet: choose *More info → Run anyway*.
+            ### Which download?
+            | File | For |
+            |---|---|
+            | `rustdb-studio_*_x64-setup.exe` | **Most people.** Double-click to install for your user — no administrator needed. |
+            | `rustdb-studio_*_x64_en-US.msi` | IT / company roll-out (Group Policy, Intune). Installs for all users; needs administrator. |
+            | `rustdb-studio_*_x64-portable.zip` | No installation: unzip and run `rustdb-studio.exe` (e.g. from a USB stick). |
+
+            Windows may show a SmartScreen notice because the files aren't code-signed yet: choose *More info → Run anyway*.

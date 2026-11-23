@@ -46,8 +46,9 @@ over the old one updates in place. The icon is drawn by `assets/make_icon.py`.
 
 ## Publishing a release on GitHub
 
-Releases are built by GitHub itself (`.github/workflows/release.yml`): push a version tag and the installer appears
-under **Releases** a few minutes later.
+Releases are built by GitHub itself (`.github/workflows/release.yml`): push a version tag and three downloads appear
+under **Releases** a few minutes later: the `.exe` installer (per user, no admin), an `.msi` (all users, for IT
+roll-out) and a portable `.zip`. Nothing needs to be uploaded by hand.
 
 ```sh
 # 1. set the new version in Cargo.toml, e.g. version = "0.2.0", and commit it
