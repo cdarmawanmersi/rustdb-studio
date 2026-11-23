@@ -35,6 +35,7 @@ State and decisions so a new session can pick up without re-reading history.
 - Installer: `cargo packager --release` (cargo-packager 0.11.8, installed in ~/.cargo/bin). Config is in `[package.metadata.packager]` in Cargo.toml: NSIS, `installer-mode = "currentUser"` (note: *installer*-mode), output in `dist/` (git-ignored). Associates .sqlite/.sqlite3/.db3.
 - `build.rs` embeds `assets/icon.ico` + product name via winresource (MSVC rc.exe); `assets/icon.png` is the window icon (`include_bytes!`). `assets/make_icon.py` (Pillow) redraws both. The image generator had no fal.ai key, so the icon is drawn in code.
 - `sqlite_arg` picks a database file from the command line → `App::open_sqlite_file` reuses or adds the connection. With a file on first start, no sample DB is created.
+- GitHub Releases: `.github/workflows/release.yml` builds the installer on windows-latest for tags `v*` (tag must equal `v` + Cargo.toml version) and attaches `dist/*-setup.exe` via softprops/action-gh-release. Tag v0.1.0 pushed 2026-11-23. The repo is private, so the run can't be checked from outside; the person sees it under Actions / Releases.
 - Release profile: thin LTO, stripped (exe ≈ 17.6 MB, installer ≈ 6.3 MB). Release builds have no console window (`windows_subsystem`).
 
 ## Traps
