@@ -37,4 +37,4 @@ State and decisions so a new session can pick up without re-reading history.
 
 ## Not done yet
 
-Roadmap ideas: CSV import; AI "explain this error" button and streamed answers; TLS/SSL connections, SSH tunnels, ER diagrams, data import, keeping a PG cursor open between "fetch next" pages, MySQL server-side early stop (it still streams past the limit, in the background).
+Roadmap ideas: CSV import; AI "explain this error" button and streamed answers; TLS/SSL connections, SSH tunnels, saving ER layouts, keeping a PG cursor open between "fetch next" pages, MySQL server-side early stop (it still streams past the limit, in the background).
