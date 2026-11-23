@@ -3328,6 +3328,7 @@ dependencies = [
  "rfd",
  "rusqlite",
  "serde",
+ "serde_json",
  "winit",
 ]
 

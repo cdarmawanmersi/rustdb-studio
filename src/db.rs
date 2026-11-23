@@ -359,6 +359,48 @@ impl Conn {
         }
     }
 
+    /// Compact "schema.table(column type, …)" list for the AI assistant, cut at `max_chars`.
+    pub fn schema_summary(&mut self, max_chars: usize) -> Res<String> {
+        let rows: Vec<Vec<String>> = match self.kind() {
+            Kind::Sqlite => {
+                let mut out = vec![];
+                for (t, _) in self.tables("main")? {
+                    for c in self.columns("main", &t)? {
+                        out.push(vec!["main".into(), t.clone(), c.name, c.data_type]);
+                    }
+                }
+                out
+            }
+            Kind::Postgres => self.strings(
+                "SELECT table_schema, table_name, column_name, data_type FROM information_schema.columns \
+                 WHERE table_schema NOT IN ('pg_catalog','information_schema') AND table_schema NOT LIKE 'pg_toast%' \
+                 ORDER BY table_schema, table_name, ordinal_position LIMIT 5000",
+            )?,
+            Kind::MySql => self.strings(
+                "SELECT table_schema, table_name, column_name, column_type FROM information_schema.columns \
+                 WHERE table_schema NOT IN ('mysql','information_schema','performance_schema','sys') \
+                 ORDER BY table_schema, table_name, ordinal_position LIMIT 5000",
+            )?,
+        };
+        let mut out = String::new();
+        let mut i = 0;
+        while i < rows.len() {
+            let (s, t) = (&rows[i][0], &rows[i][1]);
+            let mut cols = vec![];
+            while i < rows.len() && &rows[i][0] == s && &rows[i][1] == t {
+                cols.push(format!("{} {}", rows[i][2], rows[i][3]));
+                i += 1;
+            }
+            let line = format!("{s}.{t}({})\n", cols.join(", "));
+            if out.len() + line.len() > max_chars {
+                out += "… (more tables not listed)\n";
+                break;
+            }
+            out += &line;
+        }
+        Ok(out)
+    }
+
     /// Statement that opens a transaction on this engine.
     pub fn begin_sql(&self) -> &'static str {
         match self {

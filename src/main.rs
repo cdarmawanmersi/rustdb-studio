@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ai;
 mod complete;
 mod db;
 
@@ -203,11 +204,15 @@ impl Grid {
         o
     }
     fn to_csv(&self) -> String {
+        self.csv(usize::MAX)
+    }
+    /// The first `max_rows` rows as CSV.
+    fn csv(&self, max_rows: usize) -> String {
         let esc = |s: &str| {
             if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
         };
         let mut out = self.res.columns.iter().map(|c| esc(c)).collect::<Vec<_>>().join(",") + "\n";
-        for r in self.order() {
+        for r in self.order().into_iter().take(max_rows) {
             let line: Vec<String> =
                 (0..self.res.columns.len()).map(|c| esc(self.value(r, c).as_deref().unwrap_or(""))).collect();
             out += &(line.join(",") + "\n");
@@ -332,6 +337,8 @@ enum Action {
     DeleteConn(u64),
     NewConn,
     CloseTab(usize),
+    /// Put SQL from the assistant into the open SQL editor (or a new one).
+    InsertSql(String),
     /// Commit (true) or roll back (false) the open transaction.
     EndTx(u64, bool),
     SetAutoCommit(u64, bool),
@@ -356,6 +363,54 @@ struct App {
     last_ms: Option<f64>,
     /// Frames spent checking the restored window size (see `rescue_window`).
     window_checked: u8,
+    ai: AiChat,
+}
+
+#[derive(PartialEq)]
+enum Role {
+    User,
+    Assistant,
+    Error,
+}
+
+struct ChatMsg {
+    role: Role,
+    text: String,
+    /// Small grey line: what was sent along, or time and cost.
+    meta: String,
+}
+
+struct AiChat {
+    open: bool,
+    msgs: Vec<ChatMsg>,
+    input: String,
+    input_id: Option<egui::Id>,
+    /// Claude Code session, so follow-up questions keep the conversation.
+    session: Option<String>,
+    /// The schema of this connection was already sent in this conversation.
+    schema_sent_for: Option<u64>,
+    /// Set while waiting: (pending question, schema it carried).
+    pending: Option<(ai::Pending, Option<u64>)>,
+    send_schema: bool,
+    send_rows: bool,
+    send_sql: bool,
+}
+
+impl AiChat {
+    fn new() -> Self {
+        Self {
+            open: false,
+            msgs: vec![],
+            input: String::new(),
+            input_id: None,
+            session: None,
+            schema_sent_for: None,
+            pending: None,
+            send_schema: true,
+            send_rows: false,
+            send_sql: true,
+        }
+    }
 }
 
 // ---------------------------------------------------------------- setup
@@ -462,6 +517,7 @@ impl App {
             ctx: cc.egui_ctx.clone(),
             last_ms: None,
             window_checked: 0,
+            ai: AiChat::new(),
         };
         match saved {
             Some(s) if !s.conns.is_empty() || !s.scripts.is_empty() => {
@@ -623,6 +679,20 @@ impl App {
             }
             Action::DeleteConn(id) => self.confirm_delete = Some(id),
             Action::NewConn => self.dialog = Some(ConnDialog { id: None, cfg: ConnConfig::default(), test: None }),
+            Action::InsertSql(sql) => match self.tabs.get_mut(self.active) {
+                Some(Tab::Sql(t)) => {
+                    if !t.text.trim().is_empty() && !t.text.ends_with('\n') {
+                        t.text.push('\n');
+                    }
+                    t.text.push_str(&sql);
+                    t.text.push('\n');
+                    self.status = "Inserted the assistant's SQL at the end of the editor.".into();
+                }
+                _ => {
+                    let conn = self.current_conn();
+                    self.apply(Action::NewSql(conn, sql + "\n", false));
+                }
+            },
             Action::CloseTab(i) => {
                 if i < self.tabs.len() {
                     self.tabs.remove(i);
@@ -958,6 +1028,12 @@ impl eframe::App for App {
         egui::Panel::left("navigator").resizable(true).default_size(290.0).min_size(180.0).show(ui, |ui| {
             self.navigator(ui, &mut actions);
         });
+        self.ai_poll(&ctx);
+        if self.ai.open {
+            egui::Panel::right("ai").resizable(true).default_size(380.0).min_size(260.0).show(ui, |ui| {
+                self.ai_panel(ui, &mut actions);
+            });
+        }
         egui::CentralPanel::default().show(ui, |ui| self.editor_area(ui, &mut actions));
 
         self.dialogs(&ctx, &mut actions);
@@ -1082,6 +1158,13 @@ impl App {
             }
             if ui.add_enabled(cur_conn.is_some(), egui::Button::new("🔄 Refresh")).clicked() {
                 actions.push(Action::Refresh(cur_conn.unwrap_or(0)));
+            }
+            if ui
+                .selectable_label(self.ai.open, "🤖 AI Assistant")
+                .on_hover_text("Chat with your local Claude Code about your data and queries")
+                .clicked()
+            {
+                self.ai.open = !self.ai.open;
             }
             if ui.button("🕘 History").clicked() {
                 self.show_history = !self.show_history;
@@ -2582,6 +2665,233 @@ fn save_changes(
     }
     let _ = live.query("RELEASE SAVEPOINT rdb_save", 0);
     Ok(stmts.len())
+}
+
+// ---------------------------------------------------------------- AI assistant
+
+const AI_ROWS: usize = 50;
+
+impl App {
+    /// The result grid on screen (SQL result or table data), if any.
+    fn active_grid(&self) -> Option<&Grid> {
+        match self.tabs.get(self.active)? {
+            Tab::Sql(t) => t.results.get(t.active).map(|r| &r.1),
+            Tab::Table(t) => t.grid.as_ref(),
+        }
+    }
+
+    /// Send the typed question to Claude Code with the chosen context.
+    fn ai_send(&mut self, ctx: &egui::Context) {
+        let question = self.ai.input.trim().to_string();
+        if question.is_empty() || self.ai.pending.is_some() {
+            return;
+        }
+        let mut parts: Vec<String> = vec![];
+        let mut sent: Vec<&str> = vec![];
+        let mut schema_for = None;
+        let conn_id = self.current_conn();
+        let mut system = String::from(
+            "You are the assistant inside RustDB Studio, a desktop SQL client. Help the user analyse their data \
+             and write SQL. Be concise. Put every runnable SQL statement in its own ```sql code block, written \
+             for the database engine named below and using only tables and columns from the schema you were given. \
+             When analysing rows, use only the rows provided and say when the sample may not represent the whole \
+             table. You cannot run queries yourself; the user runs them.",
+        );
+        if let Some(c) = conn_id.and_then(|id| self.conns.iter_mut().find(|c| c.id == id)) {
+            system += &format!("\nConnection: \"{}\", engine: {}, environment: {}.", c.cfg.name, c.cfg.kind.label(), c.cfg.env.label());
+            if c.cfg.env == db::Env::Production {
+                system += "\nThis is a PRODUCTION database: prefer read-only queries, and clearly warn before any \
+                           statement that changes data or schema.";
+            }
+            if self.ai.send_schema && self.ai.schema_sent_for != Some(c.id) {
+                if c.busy {
+                    parts.push("(The table list isn't available right now: a query is running.)".into());
+                } else if c.connect() {
+                    match c.live.as_mut().map(|l| l.schema_summary(30_000)) {
+                        Some(Ok(s)) => {
+                            parts.push(format!("Database schema (schema.table(column type, …)):\n{s}"));
+                            schema_for = Some(c.id);
+                            sent.push("table structure");
+                        }
+                        Some(Err(e)) => parts.push(format!("(Couldn't read the table list: {e})")),
+                        None => {}
+                    }
+                }
+            }
+        }
+        if self.ai.send_sql {
+            if let Some(Tab::Sql(t)) = self.tabs.get(self.active) {
+                if !t.text.trim().is_empty() {
+                    parts.push(format!("SQL currently in the editor:\n```sql\n{}\n```", t.text.trim()));
+                    sent.push("editor SQL");
+                }
+            }
+        }
+        if self.ai.send_rows {
+            if let Some(g) = self.active_grid() {
+                let n = g.res.rows.len().min(AI_ROWS);
+                let more = if g.res.rows.len() > AI_ROWS || g.res.truncated { " (only a sample; the result has more rows)" } else { "" };
+                parts.push(format!("Current result, first {n} rows as CSV{more}:\n{}", g.csv(AI_ROWS)));
+                sent.push("result rows");
+            }
+        }
+        parts.push(format!("Question: {question}"));
+        let meta = if sent.is_empty() { String::new() } else { format!("sent with: {}", sent.join(", ")) };
+        self.ai.msgs.push(ChatMsg { role: Role::User, text: question, meta });
+        self.ai.input.clear();
+        let p = ai::ask(parts.join("\n\n"), system, self.ai.session.clone(), ctx.clone());
+        self.ai.pending = Some((p, schema_for));
+    }
+
+    /// Pick up an answer when it arrives.
+    fn ai_poll(&mut self, ctx: &egui::Context) {
+        let Some((p, _)) = &self.ai.pending else { return };
+        let got = match p.rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("The assistant stopped unexpectedly.".into()),
+        };
+        let (p, schema_for) = self.ai.pending.take().unwrap();
+        let secs = p.started.elapsed().as_secs_f64();
+        match got {
+            Ok(r) => {
+                if r.session_id.is_some() {
+                    self.ai.session = r.session_id;
+                }
+                if schema_for.is_some() {
+                    self.ai.schema_sent_for = schema_for;
+                }
+                let cost = r.cost_usd.map(|c| format!(" · ${c:.4}")).unwrap_or_default();
+                self.ai.msgs.push(ChatMsg { role: Role::Assistant, text: r.text, meta: format!("{}{cost}", fmt_dur(secs * 1000.0)) });
+            }
+            Err(e) => self.ai.msgs.push(ChatMsg { role: Role::Error, text: e, meta: String::new() }),
+        }
+    }
+
+    fn ai_panel(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let ctx = ui.ctx().clone();
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("🤖 AI Assistant").strong());
+            ui.label(RichText::new("· Claude Code").weak().small());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✖").on_hover_text("Hide").clicked() {
+                    self.ai.open = false;
+                }
+                if ui.add_enabled(self.ai.pending.is_none(), egui::Button::new("New chat").small()).clicked() {
+                    self.ai.msgs.clear();
+                    self.ai.session = None;
+                    self.ai.schema_sent_for = None;
+                }
+            });
+        });
+        ui.label(RichText::new("Runs your local Claude Code. It only sees what is ticked below and can't run anything itself.").weak().small());
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.ai.send_schema, "Table structure").on_hover_text("Table and column names of the current connection (sent once per chat)");
+            ui.checkbox(&mut self.ai.send_sql, "Editor SQL");
+            ui.checkbox(&mut self.ai.send_rows, format!("Result rows (≤{AI_ROWS})"))
+                .on_hover_text("The first rows of the result on screen, so it can analyse them");
+        });
+        ui.separator();
+
+        // Input box at the bottom.
+        let mut send = false;
+        egui::Panel::bottom("ai_input").show(ui, |ui| {
+            ui.add_space(4.0);
+            if let Some((p, _)) = &self.ai.pending {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Thinking… {:.0} s", p.started.elapsed().as_secs_f32()));
+                    if ui.button("⏹ Cancel").clicked() {
+                        p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+            // Enter sends, Shift+Enter makes a new line.
+            let focused = self.ai.input_id.is_some_and(|id| ctx.memory(|m| m.has_focus(id)));
+            if focused && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                send = true;
+            }
+            let te = ui.add(
+                egui::TextEdit::multiline(&mut self.ai.input)
+                    .id_salt("ai_input_text")
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Ask about your data or for a query…  (Enter to send, Shift+Enter for a new line)"),
+            );
+            self.ai.input_id = Some(te.id);
+            ui.horizontal(|ui| {
+                let can = self.ai.pending.is_none() && !self.ai.input.trim().is_empty();
+                if ui.add_enabled(can, egui::Button::new("➡ Send")).clicked() {
+                    send = true;
+                }
+            });
+            ui.add_space(2.0);
+        });
+        if send {
+            self.ai_send(&ctx);
+        }
+
+        egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
+            if self.ai.msgs.is_empty() {
+                ui.label(RichText::new("Try: “Which customers ordered the most last month?” or “Explain this query”.").weak());
+            }
+            for (mi, m) in self.ai.msgs.iter().enumerate() {
+                let (fill, who) = match m.role {
+                    Role::User => (Color32::from_rgb(38, 52, 78), "You"),
+                    Role::Assistant => (Color32::from_rgb(34, 34, 38), "Claude"),
+                    Role::Error => (Color32::from_rgb(70, 30, 30), "Error"),
+                };
+                egui::Frame::new().fill(fill).corner_radius(6.0).inner_margin(8.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(who).strong().small());
+                        if !m.meta.is_empty() {
+                            ui.label(RichText::new(&m.meta).weak().small());
+                        }
+                    });
+                    if m.role != Role::Assistant {
+                        ui.add(egui::Label::new(&m.text).selectable(true).wrap());
+                        return;
+                    }
+                    for (si, (code, lang, text)) in ai::segments(&m.text).into_iter().enumerate() {
+                        if !code {
+                            // ponytail: plain text; Markdown bold markers are just dropped, not rendered.
+                            ui.add(egui::Label::new(text.replace("**", "")).selectable(true).wrap());
+                            continue;
+                        }
+                        egui::Frame::new().fill(Color32::from_rgb(12, 12, 14)).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if lang == "sql" || lang.is_empty() {
+                                ui.add(egui::Label::new(sql_layout(&text)).selectable(true).wrap());
+                            } else {
+                                ui.add(egui::Label::new(RichText::new(&text).monospace()).selectable(true).wrap());
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.push_id((mi, si), |ui| {
+                                if ui.small_button("📋 Copy").clicked() {
+                                    ui.ctx().copy_text(text.clone());
+                                }
+                                if lang == "sql" || lang.is_empty() {
+                                    if ui.small_button("➡ Insert into editor").clicked() {
+                                        actions.push(Action::InsertSql(text.clone()));
+                                    }
+                                    if ui.small_button("▶ Run in new script").clicked() {
+                                        actions.push(Action::NewSql(self.current_conn(), text.clone() + "\n", true));
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
+    }
 }
 
 #[cfg(test)]
