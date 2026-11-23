@@ -3,6 +3,10 @@
 mod ai;
 mod complete;
 mod db;
+mod er;
+mod export;
+mod plan;
+mod format;
 
 use db::{ColumnInfo, Conn, ConnConfig, Kind, QueryResult};
 use eframe::egui::{self, Color32, Key, Modifiers, RichText, Sense};
@@ -63,6 +67,9 @@ struct Saved {
     scripts: Vec<(String, Option<u64>, String)>,
     max_rows: usize,
     next_id: u64,
+    /// Saved query snippets: (name, SQL).
+    #[serde(default)]
+    snippets: Vec<(String, String)>,
 }
 
 struct ConnEntry {
@@ -166,6 +173,8 @@ struct Grid {
     source: Option<(String, usize)>,
     /// How long the query took.
     elapsed_ms: Option<f64>,
+    /// Asked to show the selected cell in the value viewer.
+    view_req: bool,
 }
 
 impl Grid {
@@ -181,6 +190,7 @@ impl Grid {
             client_sort: true,
             source: None,
             elapsed_ms: None,
+            view_req: false,
         }
     }
     fn value(&self, r: usize, c: usize) -> &Option<String> {
@@ -262,6 +272,16 @@ struct SqlTab {
     last_ms: Option<f64>,
     /// Statements waiting for "Run on Production?" confirmation.
     confirm: Option<Vec<String>>,
+    /// Last EXPLAIN, drawn as a tree in the results area.
+    plan: Option<PlanView>,
+    show_plan: bool,
+    explain_analyze: bool,
+}
+
+struct PlanView {
+    root: plan::PlanNode,
+    analyze: bool,
+    sql: String,
 }
 
 type QueryOutcome = (String, Result<QueryResult, String>, f64);
@@ -276,6 +296,8 @@ struct Running {
     limit: usize,
     /// Fetching more rows for this result tab (instead of a fresh run).
     replace: Option<usize>,
+    /// This run is an EXPLAIN: show its result as a plan (engine, ANALYZE, original SQL).
+    explain: Option<(Kind, bool, String)>,
 }
 
 struct Ac {
@@ -292,6 +314,7 @@ struct Ac {
 enum Tab {
     Sql(SqlTab),
     Table(TableTab),
+    Er(er::ErDiagram),
 }
 
 impl Tab {
@@ -305,6 +328,14 @@ impl Tab {
                 let dirty = t.grid.as_ref().is_some_and(Grid::dirty);
                 format!("{} {}{}", if t.view { "👁" } else { "▦" }, t.table, if dirty { " *" } else { "" })
             }
+            Tab::Er(d) => format!("🗺 ER: {}", d.schema),
+        }
+    }
+    fn conn(&self) -> Option<u64> {
+        match self {
+            Tab::Sql(t) => t.conn,
+            Tab::Table(t) => Some(t.conn),
+            Tab::Er(d) => Some(d.conn),
         }
     }
 }
@@ -341,6 +372,10 @@ enum Action {
     CloseTab(usize),
     /// Put SQL from the assistant into the open SQL editor (or a new one).
     InsertSql(String),
+    /// Open the "Save snippet" dialog for this SQL.
+    SaveSnippet(String),
+    /// Open an ER diagram of (connection, schema).
+    OpenEr(u64, String),
     /// Commit (true) or roll back (false) the open transaction.
     EndTx(u64, bool),
     SetAutoCommit(u64, bool),
@@ -370,6 +405,14 @@ struct App {
     exit_prompt: bool,
     /// The person chose what to do with open transactions; let the window close.
     allow_close: bool,
+    snippets: Vec<(String, String)>,
+    /// Left panel shows snippets instead of the database tree.
+    show_snippets: bool,
+    /// "Save snippet" dialog: (name, SQL).
+    snippet_dialog: Option<(String, String)>,
+    show_viewer: bool,
+    viewer_pretty: bool,
+    viewer_wrap: bool,
 }
 
 #[derive(PartialEq)]
@@ -526,10 +569,17 @@ impl App {
             ai: AiChat::new(),
             exit_prompt: false,
             allow_close: false,
+            snippets: vec![],
+            show_snippets: false,
+            snippet_dialog: None,
+            show_viewer: false,
+            viewer_pretty: true,
+            viewer_wrap: true,
         };
         match saved {
             Some(s) if !s.conns.is_empty() || !s.scripts.is_empty() => {
                 app.next_id = s.next_id;
+                app.snippets = s.snippets;
                 app.max_rows = s.max_rows.max(1);
                 app.conns = s.conns.into_iter().map(|(id, c)| ConnEntry::new(id, c)).collect();
                 for (title, conn, text) in s.scripts {
@@ -687,6 +737,42 @@ impl App {
             }
             Action::DeleteConn(id) => self.confirm_delete = Some(id),
             Action::NewConn => self.dialog = Some(ConnDialog { id: None, cfg: ConnConfig::default(), test: None }),
+            Action::SaveSnippet(sql) => {
+                // Default name: the first meaningful words of the statement.
+                let name: String = sql
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with("--"))
+                    .unwrap_or("Snippet")
+                    .chars()
+                    .take(40)
+                    .collect();
+                self.snippet_dialog = Some((name, sql));
+            }
+            Action::OpenEr(conn, schema) => {
+                let found = self.tabs.iter().position(|t| matches!(t, Tab::Er(d) if d.conn == conn && d.schema == schema));
+                if let Some(i) = found {
+                    self.active = i;
+                    return;
+                }
+                let Some(c) = self.conn_mut(conn) else { return };
+                if c.busy {
+                    self.status = "A query is running on this connection — try the diagram again when it finishes.".into();
+                    return;
+                }
+                if !c.connect() {
+                    self.status = c.error.clone().unwrap_or_default();
+                    return;
+                }
+                match er::ErDiagram::load(c.live.as_mut().unwrap(), conn, &schema) {
+                    Ok(d) => {
+                        self.status = format!("ER diagram of {schema}: {} tables, {} relations", d.tables.len(), d.fks.len());
+                        self.tabs.push(Tab::Er(d));
+                        self.active = self.tabs.len() - 1;
+                    }
+                    Err(e) => self.status = format!("Couldn't build the ER diagram: {e}"),
+                }
+            }
             Action::InsertSql(sql) => match self.tabs.get_mut(self.active) {
                 Some(Tab::Sql(t)) => {
                     if !t.text.trim().is_empty() && !t.text.ends_with('\n') {
@@ -728,6 +814,36 @@ fn new_sql_tab(title: String, conn: Option<u64>, text: String) -> SqlTab {
         running: None,
         last_ms: None,
         confirm: None,
+        plan: None,
+        show_plan: false,
+        explain_analyze: false,
+    }
+}
+
+/// The statement under the cursor (or the last one before it).
+fn current_statement(t: &SqlTab) -> Option<String> {
+    let ranges = db::split_statements(&t.text);
+    let cursor_byte = t.text.char_indices().nth(t.cursor).map(|(b, _)| b).unwrap_or(t.text.len());
+    ranges
+        .iter()
+        .find(|&&(s, e)| cursor_byte >= s && cursor_byte <= e + 1)
+        .or_else(|| ranges.iter().rev().find(|&&(s, _)| s <= cursor_byte))
+        .or(ranges.first())
+        .map(|&(s, e)| t.text[s..e].trim().to_string())
+}
+
+/// Run EXPLAIN for a statement in the background; the result shows as a plan tree.
+fn start_explain(ctx: &egui::Context, t: &mut SqlTab, c: &mut ConnEntry, stmt: String) {
+    // ANALYZE really executes the statement, so it's only used for ones that just read.
+    let analyze = t.explain_analyze && db::is_read_only(&stmt);
+    if t.explain_analyze && !analyze {
+        t.log.push((true, "Analyze skipped: this statement changes data, so only the estimated plan is shown.".into()));
+    }
+    let kind = c.cfg.kind;
+    let sql = plan::explain_sql(kind, &stmt, analyze);
+    spawn_queries(ctx, t, c, vec![sql], usize::MAX, None);
+    if let Some(r) = t.running.as_mut() {
+        r.explain = Some((kind, analyze, stmt));
     }
 }
 
@@ -820,7 +936,7 @@ fn spawn_queries(
         ctx.request_repaint();
     });
     t.running =
-        Some(Running { rx, started: Instant::now(), cancel, conn_id: c.id, cancelled: false, limit: max_rows, replace });
+        Some(Running { rx, started: Instant::now(), cancel, conn_id: c.id, cancelled: false, limit: max_rows, replace, explain: None });
 }
 
 /// Pick up a finished background query: give the connection back and show the results.
@@ -844,6 +960,39 @@ fn finish_sql(t: &mut SqlTab, conns: &mut [ConnEntry], history: &mut Vec<History
         return None;
     };
     let name = c.as_ref().map(|c| c.cfg.name.clone()).unwrap_or_default();
+    if let Some((kind, analyze, stmt)) = run.explain.clone() {
+        // EXPLAIN: read the plan into a tree for the "Plan" view.
+        let mut ms = 0.0;
+        match outs.into_iter().next() {
+            Some((_, Ok(r), took)) => {
+                ms = took;
+                match plan::parse(kind, &r) {
+                    Ok(root) => {
+                        t.plan = Some(PlanView { root, analyze, sql: stmt });
+                        t.show_plan = true;
+                        t.show_log = false;
+                        t.log.push((true, format!("Plan ready in {}", fmt_dur(took))));
+                    }
+                    Err(e) => {
+                        t.log.push((false, e));
+                        t.show_log = true;
+                    }
+                }
+            }
+            Some((_, Err(e), _)) => {
+                t.log.push((false, format!("EXPLAIN failed: {e}")));
+                t.show_log = true;
+            }
+            None => {}
+        }
+        if let Some(c) = c {
+            c.busy = false;
+            if c.schemas.is_some() {
+                c.live = Some(conn);
+            }
+        }
+        return Some((name, ms));
+    }
     if let (Some(i), Some((sql, r, ms))) = (run.replace, outs.first()) {
         // "Fetch more": swap in the bigger result, keep the other result tabs.
         match r {
@@ -1010,7 +1159,11 @@ impl eframe::App for App {
                 _ => None,
             })
             .collect();
-        eframe::set_value(storage, "state", &Saved { conns, scripts, max_rows: self.max_rows, next_id: self.next_id });
+        eframe::set_value(
+            storage,
+            "state",
+            &Saved { conns, scripts, max_rows: self.max_rows, next_id: self.next_id, snippets: self.snippets.clone() },
+        );
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -1054,6 +1207,13 @@ impl eframe::App for App {
             });
         }
         egui::CentralPanel::default().show(ui, |ui| self.editor_area(ui, &mut actions));
+        if let Some(g) = self.active_grid_mut() {
+            if std::mem::take(&mut g.view_req) {
+                self.show_viewer = true;
+            }
+        }
+        self.value_viewer(&ctx);
+        self.snippet_window(&ctx);
 
         self.dialogs(&ctx, &mut actions);
         self.exit_guard(ui);
@@ -1296,25 +1456,31 @@ impl App {
     }
 
     fn current_conn(&self) -> Option<u64> {
-        match self.tabs.get(self.active) {
-            Some(Tab::Sql(t)) => t.conn,
-            Some(Tab::Table(t)) => Some(t.conn),
-            None => None,
-        }
-        .or(self.conns.first().map(|c| c.id))
+        self.tabs.get(self.active).and_then(Tab::conn).or(self.conns.first().map(|c| c.id))
     }
 
     fn navigator(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Database Navigator").strong());
+            if ui.selectable_label(!self.show_snippets, RichText::new("Database Navigator").strong()).clicked() {
+                self.show_snippets = false;
+            }
+            if ui.selectable_label(self.show_snippets, format!("⭐ Snippets ({})", self.snippets.len())).clicked() {
+                self.show_snippets = true;
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("➕").on_hover_text("New connection").clicked() {
+                if !self.show_snippets && ui.small_button("➕").on_hover_text("New connection").clicked() {
                     actions.push(Action::NewConn);
                 }
             });
         });
-        ui.add(egui::TextEdit::singleline(&mut self.nav_filter).hint_text("🔍 Filter tables…").desired_width(f32::INFINITY));
+        let hint = if self.show_snippets { "🔍 Filter snippets…" } else { "🔍 Filter tables…" };
+        ui.add(egui::TextEdit::singleline(&mut self.nav_filter).hint_text(hint).desired_width(f32::INFINITY));
+        if self.show_snippets {
+            ui.separator();
+            self.snippets_list(ui, actions);
+            return;
+        }
         ui.separator();
         let filter = self.nav_filter.to_lowercase();
         egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
@@ -1342,10 +1508,7 @@ impl App {
                 for i in 0..self.tabs.len() {
                     let title = self.tabs[i].title(&self.conns);
                     // Tabs on Test / Production connections take that connection's colour.
-                    let conn = match &self.tabs[i] {
-                        Tab::Sql(t) => t.conn,
-                        Tab::Table(t) => Some(t.conn),
-                    };
+                    let conn = self.tabs[i].conn();
                     let env = conn.and_then(|id| self.conns.iter().find(|c| c.id == id)).map(|c| c.cfg.env);
                     let title = match env {
                         Some(e @ (db::Env::Test | db::Env::Production)) => {
@@ -1370,13 +1533,18 @@ impl App {
         let active = self.active;
         let Some(tab) = self.tabs.get_mut(active) else { return };
         match tab {
-            Tab::Sql(t) => sql_editor(ui, t, &mut self.conns, &names, max_rows, active),
+            Tab::Sql(t) => sql_editor(ui, t, &mut self.conns, &names, max_rows, active, actions),
             Tab::Table(t) => match self.conns.iter_mut().find(|c| c.id == t.conn) {
                 Some(c) => table_editor(ui, t, c, max_rows, actions),
                 None => {
                     ui.label("This connection was deleted.");
                 }
             },
+            Tab::Er(d) => {
+                if let Some(table) = d.ui(ui) {
+                    actions.push(Action::OpenTable(d.conn, d.schema.clone(), table, false));
+                }
+            }
         }
     }
 
@@ -1638,6 +1806,10 @@ fn conn_tree(ui: &mut egui::Ui, c: &mut ConnEntry, filter: &str, actions: &mut V
                         actions.push(Action::NewSql(Some(id), String::new(), false));
                         ui.close();
                     }
+                    if ui.button("🗺 ER diagram").clicked() {
+                        actions.push(Action::OpenEr(id, s.clone()));
+                        ui.close();
+                    }
                     if ui.button("Copy name").clicked() {
                         ui.ctx().copy_text(s.clone());
                         ui.close();
@@ -1662,6 +1834,16 @@ fn conn_tree(ui: &mut egui::Ui, c: &mut ConnEntry, filter: &str, actions: &mut V
         if ui.button("📝 New SQL script").clicked() {
             actions.push(Action::NewSql(Some(id), String::new(), false));
             ui.close();
+        }
+        // Main schema: SQLite's only one, else "public" / the database's own, else the first.
+        let main_schema = c.schemas.as_ref().and_then(|s| {
+            s.iter().find(|x| *x == "main" || *x == "public" || **x == c.cfg.database).or(s.first()).cloned()
+        });
+        if let Some(s) = main_schema {
+            if ui.button(format!("🗺 ER diagram ({s})")).clicked() {
+                actions.push(Action::OpenEr(id, s));
+                ui.close();
+            }
         }
         ui.separator();
         if ui.button("✏ Edit connection…").clicked() {
@@ -1757,15 +1939,7 @@ fn table_node(ui: &mut egui::Ui, c: &mut ConnEntry, schema: &str, table: &str, v
 
 // ---------------------------------------------------------------- SQL editor
 
-const KEYWORDS: &[&str] = &[
-    "SELECT", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "IS", "NULL", "AS", "ON", "JOIN", "LEFT", "RIGHT", "INNER",
-    "OUTER", "FULL", "CROSS", "GROUP", "BY", "ORDER", "HAVING", "LIMIT", "OFFSET", "INSERT", "INTO", "VALUES",
-    "UPDATE", "SET", "DELETE", "CREATE", "TABLE", "VIEW", "INDEX", "DROP", "ALTER", "ADD", "COLUMN", "PRIMARY",
-    "KEY", "FOREIGN", "REFERENCES", "UNIQUE", "DEFAULT", "DISTINCT", "UNION", "ALL", "CASE", "WHEN", "THEN",
-    "ELSE", "END", "ASC", "DESC", "LIKE", "BETWEEN", "EXISTS", "WITH", "BEGIN", "COMMIT", "ROLLBACK", "IF",
-    "INTEGER", "TEXT", "REAL", "VARCHAR", "INT", "BOOLEAN", "DATE", "TIMESTAMP", "COUNT", "SUM", "AVG", "MIN",
-    "MAX", "ROUND", "COALESCE", "CAST", "TRUE", "FALSE", "RETURNING", "EXPLAIN", "SHOW", "USE", "DATABASE",
-];
+use format::KEYWORDS;
 
 fn sql_layout(text: &str) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
@@ -1821,15 +1995,18 @@ fn sql_editor(
     names: &[(u64, String)],
     max_rows: usize,
     tab_index: usize,
+    actions: &mut Vec<Action>,
 ) {
     let mut run: Option<bool> = None;
+    let mut explain = false;
     if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter)) {
         run = Some(false);
     }
     if ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::X)) {
         run = Some(true);
     }
-    ui.horizontal(|ui| {
+    let mut format = ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::F));
+    ui.horizontal_wrapped(|ui| {
         if let Some(r) = t.running.as_mut() {
             // Keep the timer ticking while the database works in the background.
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
@@ -1846,6 +2023,20 @@ fn sql_editor(
             }
             if ui.button("⏩ Run script").on_hover_text("Run every statement (Alt+X)").clicked() {
                 run = Some(true);
+            }
+            if ui.button("📊 Explain").on_hover_text("Show how the database will run the statement under the cursor").clicked() {
+                explain = true;
+            }
+            ui.checkbox(&mut t.explain_analyze, "Analyze")
+                .on_hover_text("Really run the query to measure it (only for queries that just read data)");
+        }
+        ui.separator();
+        if ui.button("✨ Format").on_hover_text("Tidy up the SQL (Ctrl+Shift+F)").clicked() {
+            format = true;
+        }
+        if ui.button("⭐ Save snippet").on_hover_text("Save the statement under the cursor for later").clicked() {
+            if let Some(s) = current_statement(t) {
+                actions.push(Action::SaveSnippet(s));
             }
         }
         ui.separator();
@@ -1873,6 +2064,19 @@ fn sql_editor(
             Some(c) => start_sql(&ui.ctx().clone(), t, c, max_rows, script),
             None => {
                 t.log.push((false, "Pick a connection for this script first.".into()));
+                t.show_log = true;
+            }
+        }
+    }
+    if format && !t.text.trim().is_empty() {
+        t.text = format::format_sql(&t.text);
+        t.cursor = t.cursor.min(t.text.chars().count());
+    }
+    if explain {
+        match (t.conn.and_then(|id| conns.iter_mut().find(|c| c.id == id)), current_statement(t)) {
+            (Some(c), Some(stmt)) => start_explain(&ui.ctx().clone(), t, c, stmt),
+            _ => {
+                t.log.push((false, "Pick a connection and put the cursor on a statement to explain.".into()));
                 t.show_log = true;
             }
         }
@@ -1938,13 +2142,14 @@ fn sql_editor(
         }
     }
 
-    if !t.results.is_empty() || !t.log.is_empty() {
+    let kind = t.conn.and_then(|id| conns.iter().find(|c| c.id == id)).map_or(Kind::Postgres, |c| c.cfg.kind);
+    if !t.results.is_empty() || !t.log.is_empty() || t.plan.is_some() {
         let h = ui.available_height();
         let fetch_more = egui::Panel::bottom(("results", tab_index))
             .resizable(true)
             .default_size(h * 0.58)
             .min_size(120.0)
-            .show(ui, |ui| results_panel(ui, t, tab_index, max_rows))
+            .show(ui, |ui| results_panel(ui, t, tab_index, max_rows, kind))
             .inner;
         if let Some((i, sql, limit)) = fetch_more {
             if let Some(c) = t.conn.and_then(|id| conns.iter_mut().find(|c| c.id == id)) {
@@ -2170,24 +2375,44 @@ fn build_completions(
 }
 
 /// Returns (result tab, statement, new row limit) when the person asks for more rows.
-fn results_panel(ui: &mut egui::Ui, t: &mut SqlTab, tab_index: usize, page: usize) -> Option<(usize, String, usize)> {
+fn results_panel(
+    ui: &mut egui::Ui,
+    t: &mut SqlTab,
+    tab_index: usize,
+    page: usize,
+    kind: Kind,
+) -> Option<(usize, String, usize)> {
     let mut fetch_more = None;
+    let on_grid = !t.show_log && !t.show_plan;
     ui.horizontal(|ui| {
         for (i, (name, g)) in t.results.iter().enumerate() {
             let time = g.elapsed_ms.map(|ms| format!(" · {}", fmt_dur(ms))).unwrap_or_default();
             let label = format!("▦ {name} ({}{}){time}", g.res.rows.len(), if g.res.truncated { "+" } else { "" });
-            if ui.selectable_label(!t.show_log && t.active == i, label).clicked() {
+            if ui.selectable_label(on_grid && t.active == i, label).clicked() {
                 t.active = i;
                 t.show_log = false;
+                t.show_plan = false;
             }
         }
-        if ui.selectable_label(t.show_log || t.results.is_empty(), "📜 Output").clicked() {
+        if t.plan.is_some() && ui.selectable_label(t.show_plan && !t.show_log, "📊 Plan").clicked() {
+            t.show_plan = true;
+            t.show_log = false;
+        }
+        if ui.selectable_label(t.show_log || (t.results.is_empty() && !t.show_plan), "📜 Output").clicked() {
             t.show_log = true;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some((_, g)) = t.results.get(t.active) {
-                if ui.button("⬇ Export CSV").clicked() {
-                    export_csv(g);
+            if let (true, Some((_, g))) = (on_grid, t.results.get_mut(t.active)) {
+                // INSERT statements need a table name: the first table the query reads, else a placeholder.
+                let table = g
+                    .source
+                    .as_ref()
+                    .and_then(|(sql, _)| complete::table_refs(sql).into_iter().next())
+                    .map(|(name, _)| kind.ident(&name))
+                    .unwrap_or_else(|| "my_table".into());
+                export_menu(ui, g, kind, &table);
+                if ui.button("🔍 Value").on_hover_text("Show the selected cell in full (long text, pretty JSON)").clicked() {
+                    g.view_req = true;
                 }
                 // More rows exist: run it again with a bigger limit. The database still stops early,
                 // so this stays cheap. Only for read-only statements, so nothing is written twice.
@@ -2207,6 +2432,13 @@ fn results_panel(ui: &mut egui::Ui, t: &mut SqlTab, tab_index: usize, page: usiz
     // Footer like a status line: response time, rows, and the statement it belongs to.
     egui::Panel::bottom(("result_footer", tab_index)).show(ui, |ui| {
         ui.horizontal(|ui| {
+            if let (true, Some(p)) = (t.show_plan && !t.show_log, &t.plan) {
+                ui.label(RichText::new(if p.analyze { "Measured plan (EXPLAIN ANALYZE)" } else { "Estimated plan" }).weak());
+                ui.separator();
+                let one: String = p.sql.split_whitespace().collect::<Vec<_>>().join(" ");
+                ui.add(egui::Label::new(RichText::new(one).monospace().weak()).truncate());
+                return;
+            }
             let shown = if t.show_log { None } else { t.results.get(t.active) };
             match (shown, t.last_ms) {
                 (Some((_, g)), _) if g.elapsed_ms.is_some() => {
@@ -2229,7 +2461,9 @@ fn results_panel(ui: &mut egui::Ui, t: &mut SqlTab, tab_index: usize, page: usiz
             }
         });
     });
-    if t.show_log || t.results.is_empty() {
+    if let (false, true, Some(p)) = (t.show_log, t.show_plan, &t.plan) {
+        plan_ui(ui, p);
+    } else if t.show_log || t.results.is_empty() {
         egui::ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             for (ok, line) in &t.log {
                 ui.colored_label(if *ok { Color32::from_rgb(190, 190, 190) } else { ERR_COLOR }, line);
@@ -2247,10 +2481,128 @@ fn results_panel(ui: &mut egui::Ui, t: &mut SqlTab, tab_index: usize, page: usiz
     fetch_more
 }
 
-fn export_csv(g: &Grid) {
-    if let Some(p) = rfd::FileDialog::new().add_filter("CSV", &["csv"]).set_file_name("export.csv").save_file() {
-        let _ = std::fs::write(p, g.to_csv());
-    }
+/// Rows as shown (sorted, with unsaved edits), for exporting.
+fn grid_rows(g: &Grid) -> export::Rows {
+    g.order().into_iter().map(|r| (0..g.res.columns.len()).map(|c| g.value(r, c).clone()).collect()).collect()
+}
+
+/// "⬇ Export" menu: CSV, Excel, JSON, SQL INSERT. `table` is used in the INSERT statements.
+fn export_menu(ui: &mut egui::Ui, g: &Grid, kind: Kind, table: &str) {
+    ui.menu_button("⬇ Export", |ui| {
+        let save = |ext: &str, label: &str| {
+            rfd::FileDialog::new().add_filter(label, &[ext]).set_file_name(format!("export.{ext}")).save_file()
+        };
+        let mut msg = None;
+        if ui.button("CSV (.csv)").clicked() {
+            if let Some(p) = save("csv", "CSV") {
+                msg = std::fs::write(p, g.to_csv()).err().map(|e| e.to_string());
+            }
+            ui.close();
+        }
+        if ui.button("Excel (.xlsx)").clicked() {
+            if let Some(p) = save("xlsx", "Excel") {
+                msg = export::to_xlsx(&g.res.columns, &grid_rows(g), &p).err();
+            }
+            ui.close();
+        }
+        if ui.button("JSON (.json)").clicked() {
+            if let Some(p) = save("json", "JSON") {
+                msg = std::fs::write(p, export::to_json(&g.res.columns, &grid_rows(g))).err().map(|e| e.to_string());
+            }
+            ui.close();
+        }
+        if ui.button("SQL INSERT statements (.sql)").clicked() {
+            if let Some(p) = save("sql", "SQL") {
+                let sql = export::to_inserts(&g.res.columns, &grid_rows(g), kind, table);
+                msg = std::fs::write(p, sql).err().map(|e| e.to_string());
+            }
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("📋 Copy as INSERT statements").clicked() {
+            ui.ctx().copy_text(export::to_inserts(&g.res.columns, &grid_rows(g), kind, table));
+            ui.close();
+        }
+        if ui.button("📋 Copy as JSON").clicked() {
+            ui.ctx().copy_text(export::to_json(&g.res.columns, &grid_rows(g)));
+            ui.close();
+        }
+        if let Some(e) = msg {
+            ui.colored_label(ERR_COLOR, format!("Export failed: {e}"));
+        }
+        ui.label(RichText::new(format!("{} rows as shown (sort and unsaved edits included)", g.res.rows.len())).weak().small());
+    });
+}
+
+/// The EXPLAIN plan as an indented tree with cost (or time) bars — red is where the work goes.
+fn plan_ui(ui: &mut egui::Ui, p: &PlanView) {
+    let use_time = p.analyze && p.root.max_time() > 0.0;
+    let max = if use_time { p.root.max_time() } else { p.root.max_cost() };
+    // SQLite plans carry no numbers: no bars then.
+    let bars = max > 0.0;
+    egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+        fn row(ui: &mut egui::Ui, n: &plan::PlanNode, depth: usize, max: f64, use_time: bool, bars: bool) {
+            let value = if use_time { n.time_ms } else { n.cost };
+            ui.horizontal(|ui| {
+                ui.add_space(depth as f32 * 22.0);
+                ui.label(RichText::new(if depth == 0 { "◆" } else { "└" }).weak());
+                // Bar: how much of the whole this step costs.
+                if bars {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(110.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 3.0, Color32::from_rgb(45, 45, 52));
+                    if let Some(v) = value {
+                        let f = (v / max).clamp(0.0, 1.0) as f32;
+                        let color = if f > 0.66 { ERR_COLOR } else if f > 0.33 { ACCENT } else { OK_COLOR };
+                        let mut bar = rect;
+                        bar.set_width((rect.width() * f).max(2.0));
+                        ui.painter().rect_filled(bar, 3.0, color);
+                    }
+                }
+                ui.label(RichText::new(&n.label).strong());
+                // Reading every row of a table is the classic slow spot.
+                let l = n.label.to_ascii_uppercase();
+                let full_scan = l.starts_with("SEQ SCAN") || l.starts_with("FULL TABLE SCAN") || (l.starts_with("SCAN ") && !l.contains("INDEX"));
+                if full_scan {
+                    ui.label(RichText::new("⚠ reads the whole table").small().color(ACCENT))
+                        .on_hover_text("Fine for small tables; on big ones an index on the filtered columns usually helps");
+                }
+                let mut facts = vec![];
+                if let Some(t) = n.time_ms {
+                    facts.push(fmt_dur(t));
+                }
+                if let Some(c) = n.cost {
+                    facts.push(format!("cost {c:.1}"));
+                }
+                if let Some(r) = n.rows {
+                    facts.push(format!("{r:.0} rows"));
+                }
+                if !facts.is_empty() {
+                    ui.label(RichText::new(facts.join(" · ")).weak());
+                }
+            });
+            for d in &n.detail {
+                ui.horizontal(|ui| {
+                    ui.add_space(depth as f32 * 22.0 + if bars { 140.0 } else { 24.0 });
+                    ui.label(RichText::new(d).monospace().small().color(Color32::from_rgb(150, 200, 230)));
+                });
+            }
+            for c in &n.children {
+                row(ui, c, depth + 1, max, use_time, bars);
+            }
+        }
+        ui.label(
+            RichText::new(if !bars {
+                "Steps the database takes, top to bottom."
+            } else if use_time {
+                "Bars show measured time per step (red = slowest)."
+            } else {
+                "Bars show the database's cost estimate per step (red = most expensive)."
+            })
+            .weak()
+            .small(),
+        );
+        row(ui, &p.root, 0, max, use_time, bars);
+    });
 }
 
 // ---------------------------------------------------------------- grid
@@ -2283,6 +2635,7 @@ fn grid_ui(ui: &mut egui::Ui, g: &mut Grid, editable: bool, id: impl std::hash::
     let mut commit: Option<(usize, usize, Option<String>)> = None;
     let mut cancel_edit = false;
     let mut delete_row = None;
+    let mut view_at = None;
     let mut overlays: Vec<(egui::Rect, bool)> = vec![];
     egui::ScrollArea::horizontal().id_salt((id, "h")).auto_shrink(false).show(ui, |ui| {
         let mut tb = TableBuilder::new(ui)
@@ -2362,8 +2715,14 @@ fn grid_ui(ui: &mut egui::Ui, g: &mut Grid, editable: bool, id: impl std::hash::
                     }
                     if resp.double_clicked() && editable && !deleted {
                         start_edit = Some((r, c));
+                    } else if resp.double_clicked() {
+                        view_at = Some((r, c));
                     }
                     resp.context_menu(|ui| {
+                        if ui.button("🔍 View value").clicked() {
+                            view_at = Some((r, c));
+                            ui.close();
+                        }
                         if ui.button("Copy value").clicked() {
                             ui.ctx().copy_text(g.value(r, c).clone().unwrap_or_default());
                             ui.close();
@@ -2399,6 +2758,10 @@ fn grid_ui(ui: &mut egui::Ui, g: &mut Grid, editable: bool, id: impl std::hash::
 
     if let Some(s) = new_sel {
         g.sel = Some(s);
+    }
+    if let Some(s) = view_at {
+        g.sel = Some(s);
+        g.view_req = true;
     }
     if cancel_edit {
         g.editing = None;
@@ -2617,10 +2980,11 @@ fn data_ui(
         if ui.add_enabled(dirty, egui::Button::new("↩ Cancel")).clicked() {
             reload = true;
         }
-        if let Some(g) = &t.grid {
+        if let Some(g) = t.grid.as_mut() {
             ui.separator();
-            if ui.button("⬇ Export CSV").clicked() {
-                export_csv(g);
+            export_menu(ui, g, kind, q);
+            if ui.button("🔍 Value").on_hover_text("Show the selected cell in full (long text, pretty JSON)").clicked() {
+                g.view_req = true;
             }
         }
     });
@@ -2813,6 +3177,149 @@ fn save_changes(
     Ok(stmts.len())
 }
 
+// ---------------------------------------------------------------- snippets & value viewer
+
+impl App {
+    fn snippets_list(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let filter = self.nav_filter.to_lowercase();
+        let mut delete = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if self.snippets.is_empty() {
+                ui.label(RichText::new("No snippets yet. In a SQL editor, put the cursor on a statement and press ⭐ Save snippet.").weak());
+            }
+            for (i, (name, sql)) in self.snippets.iter().enumerate() {
+                if !filter.is_empty() && !name.to_lowercase().contains(&filter) && !sql.to_lowercase().contains(&filter) {
+                    continue;
+                }
+                let resp = ui
+                    .add(egui::Button::selectable(false, format!("⭐ {name}")).truncate())
+                    .on_hover_ui(|ui| {
+                        ui.add(egui::Label::new(sql_layout(sql)));
+                        ui.label(RichText::new("Click to insert · right-click for more").weak().small());
+                    });
+                if resp.clicked() {
+                    actions.push(Action::InsertSql(sql.clone()));
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("➡ Insert into editor").clicked() {
+                        actions.push(Action::InsertSql(sql.clone()));
+                        ui.close();
+                    }
+                    if ui.button("📝 Open in new script").clicked() {
+                        actions.push(Action::NewSql(self.current_conn(), sql.clone() + "\n", false));
+                        ui.close();
+                    }
+                    if ui.button("📋 Copy").clicked() {
+                        ui.ctx().copy_text(sql.clone());
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("🗑 Delete snippet").clicked() {
+                        delete = Some(i);
+                        ui.close();
+                    }
+                });
+            }
+        });
+        if let Some(i) = delete {
+            let (name, _) = self.snippets.remove(i);
+            self.status = format!("Deleted snippet \"{name}\"");
+        }
+    }
+
+    fn snippet_window(&mut self, ctx: &egui::Context) {
+        let Some((name, sql)) = self.snippet_dialog.as_mut() else { return };
+        let mut done: Option<bool> = None;
+        egui::Window::new("⭐ Save snippet").collapsible(false).resizable(true).default_width(460.0).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+            });
+            ui.label("SQL");
+            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(sql).code_editor().desired_width(f32::INFINITY).desired_rows(6));
+            });
+            ui.horizontal(|ui| {
+                let ok = !name.trim().is_empty() && !sql.trim().is_empty();
+                if ui.add_enabled(ok, egui::Button::new(RichText::new("Save").strong())).clicked() {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        match done {
+            Some(true) => {
+                let (name, sql) = self.snippet_dialog.take().unwrap();
+                let name = name.trim().to_string();
+                // Same name: replace, so saving again updates the snippet.
+                self.snippets.retain(|s| s.0 != name);
+                self.snippets.push((name.clone(), sql.trim().to_string()));
+                self.snippets.sort_by_key(|s| s.0.to_lowercase());
+                self.status = format!("Saved snippet \"{name}\" — find it under ⭐ Snippets on the left.");
+            }
+            Some(false) => self.snippet_dialog = None,
+            None => {}
+        }
+    }
+
+    /// Shows the selected cell of the result on screen in full; follows the selection.
+    fn value_viewer(&mut self, ctx: &egui::Context) {
+        if !self.show_viewer {
+            return;
+        }
+        let picked = self.active_grid().and_then(|g| {
+            let (r, c) = g.sel?;
+            Some((g.res.columns.get(c)?.clone(), g.value(r, c).clone()))
+        });
+        let mut open = true;
+        let (pretty, wrap) = (&mut self.viewer_pretty, &mut self.viewer_wrap);
+        egui::Window::new("🔍 Value viewer").open(&mut open).default_size([460.0, 360.0]).resizable(true).show(ctx, |ui| {
+            let Some((col, value)) = picked else {
+                ui.label(RichText::new("Click a cell in a result to see its full value here.").weak());
+                return;
+            };
+            let json = value.as_deref().and_then(|v| {
+                let t = v.trim_start();
+                (t.starts_with('{') || t.starts_with('[')).then(|| serde_json::from_str::<serde_json::Value>(v).ok()).flatten()
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&col).strong());
+                match &value {
+                    None => ui.label(RichText::new("NULL").italics().color(NULL_COLOR)),
+                    Some(v) => ui.label(RichText::new(format!("{} characters", v.chars().count())).weak()),
+                };
+                if json.is_some() {
+                    ui.label(RichText::new("JSON").small().color(Color32::BLACK).background_color(ACCENT));
+                    ui.checkbox(pretty, "Pretty");
+                }
+                ui.checkbox(wrap, "Wrap");
+            });
+            let mut text = match (&json, *pretty) {
+                (Some(j), true) => serde_json::to_string_pretty(j).unwrap_or_default(),
+                _ => value.clone().unwrap_or_default(),
+            };
+            ui.horizontal(|ui| {
+                if ui.button("📋 Copy").clicked() {
+                    ui.ctx().copy_text(text.clone());
+                }
+            });
+            ui.separator();
+            egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+                let te = egui::TextEdit::multiline(&mut text)
+                    .code_editor()
+                    .interactive(true)
+                    .desired_width(if *wrap { ui.available_width() } else { f32::INFINITY });
+                let te = if *wrap { te } else { te.clip_text(false) };
+                // Read-only view: typed changes are discarded each frame.
+                ui.add(te);
+            });
+        });
+        self.show_viewer = open;
+    }
+}
+
 // ---------------------------------------------------------------- AI assistant
 
 const AI_ROWS: usize = 50;
@@ -2823,6 +3330,16 @@ impl App {
         match self.tabs.get(self.active)? {
             Tab::Sql(t) => t.results.get(t.active).map(|r| &r.1),
             Tab::Table(t) => t.grid.as_ref(),
+            Tab::Er(_) => None,
+        }
+    }
+
+    fn active_grid_mut(&mut self) -> Option<&mut Grid> {
+        match self.tabs.get_mut(self.active)? {
+            Tab::Sql(t) if !t.show_log && !t.show_plan => t.results.get_mut(t.active).map(|r| &mut r.1),
+            Tab::Sql(_) => None,
+            Tab::Table(t) => t.grid.as_mut(),
+            Tab::Er(_) => None,
         }
     }
 

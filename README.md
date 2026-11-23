@@ -12,6 +12,12 @@ A desktop database manager written in Rust (eframe/egui), in the spirit of DBeav
 - Result grid with sorting, copy, CSV export
 - Table view: Properties, Data (filter, sort, paging, edit / add / delete rows saved in one transaction) and DDL
 - Query history
+- SQL formatter (✨ Format / Ctrl+Shift+F)
+- Value viewer for long text and JSON (pretty-printed), follows the selected cell
+- Export results as CSV, Excel (.xlsx), JSON or SQL INSERT statements (or copy them)
+- Saved query snippets (⭐) in the left panel
+- Visual EXPLAIN plan (📊 Explain, optional Analyze) with cost/time bars and full-scan warnings
+- ER diagram of a schema: tables, keys and foreign-key links on a draggable, zoomable canvas
 - Development / Test / Production flag per connection; Production defaults to manual commit (Commit / Rollback in the toolbar), switchable auto / manual commit
 - AI assistant panel using your local [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`claude` on PATH): ask about your data or for a query; it can see the table structure, editor SQL and result rows you choose to send, and SQL in its answers can be inserted or run with one click
 

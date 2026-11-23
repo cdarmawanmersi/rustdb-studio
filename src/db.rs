@@ -195,7 +195,17 @@ fn collect_pg(msgs: Vec<postgres::SimpleQueryMessage>, limit: usize, out: &mut Q
 
 /// True for statements that only read, so running them again is harmless.
 pub fn is_read_only(sql: &str) -> bool {
+    let words = || {
+        sql.to_ascii_uppercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
     match leading_keyword(sql).as_str() {
+        // EXPLAIN ANALYZE really runs the statement it explains.
+        "EXPLAIN" if words().iter().any(|w| w == "ANALYZE" || w == "ANALYSE") => words().iter().all(|w| {
+            !matches!(w.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "INTO" | "CREATE" | "DROP" | "ALTER" | "TRUNCATE")
+        }),
         "SELECT" | "VALUES" | "TABLE" | "SHOW" | "EXPLAIN" | "PRAGMA" | "DESCRIBE" | "DESC" => {
             !sql.to_ascii_uppercase().contains(" INTO ")
         }
@@ -357,6 +367,44 @@ impl Conn {
             Conn::Postgres(..) => Kind::Postgres,
             Conn::MySql(_) => Kind::MySql,
         }
+    }
+
+    /// Foreign keys in a schema: (table, column, referenced table, referenced column).
+    pub fn foreign_keys(&mut self, schema: &str) -> Res<Vec<(String, String, String, String)>> {
+        let k = self.kind();
+        let s = k.literal(&Some(schema.into()));
+        let rows = match k {
+            Kind::Sqlite => {
+                let mut out = vec![];
+                for (t, view) in self.tables("main")? {
+                    if view {
+                        continue;
+                    }
+                    // Rows: id, seq, table, from, to, …
+                    let r = self.query(&format!("PRAGMA foreign_key_list({})", k.ident(&t)), usize::MAX)?;
+                    for row in r.rows {
+                        let g = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+                        out.push(vec![t.clone(), g(3), g(2), g(4)]);
+                    }
+                }
+                out
+            }
+            Kind::Postgres => self.strings(&format!(
+                "SELECT kcu.table_name, kcu.column_name, ccu.table_name, ccu.column_name \
+                 FROM information_schema.table_constraints tc \
+                 JOIN information_schema.key_column_usage kcu \
+                   ON kcu.constraint_name = tc.constraint_name AND kcu.table_schema = tc.table_schema \
+                 JOIN information_schema.constraint_column_usage ccu \
+                   ON ccu.constraint_name = tc.constraint_name AND ccu.constraint_schema = tc.table_schema \
+                 WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = {s}"
+            ))?,
+            Kind::MySql => self.strings(&format!(
+                "SELECT table_name, column_name, referenced_table_name, referenced_column_name \
+                 FROM information_schema.key_column_usage \
+                 WHERE referenced_table_name IS NOT NULL AND table_schema = {s}"
+            ))?,
+        };
+        Ok(rows.into_iter().filter(|r| r.len() >= 4).map(|r| (r[0].clone(), r[1].clone(), r[2].clone(), r[3].clone())).collect())
     }
 
     /// Compact "schema.table(column type, …)" list for the AI assistant, cut at `max_chars`.
@@ -648,6 +696,8 @@ mod tests {
         assert!(is_read_only("select * from t") && is_read_only("with a as (select 1) select * from a"));
         assert!(!is_read_only("with a as (delete from t returning *) select * from a"));
         assert!(!is_read_only("update t set a = 1") && !is_read_only("select 1 into x"));
+        assert!(is_read_only("explain analyze select * from t") && is_read_only("explain delete from t"));
+        assert!(!is_read_only("EXPLAIN (ANALYZE) DELETE FROM t"));
         assert_eq!(Kind::MySql.literal(&Some("a'\\".into())), "'a''\\\\'");
 
         let mut c = Conn::Sqlite(rusqlite::Connection::open_in_memory().unwrap());
