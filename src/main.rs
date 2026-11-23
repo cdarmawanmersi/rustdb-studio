@@ -69,6 +69,9 @@ struct Saved {
     snippets: Vec<(String, String)>,
     #[serde(default = "yes")]
     dark: bool,
+    /// AI assistant conversations.
+    #[serde(default)]
+    ai_chats: Vec<Conversation>,
 }
 
 fn yes() -> bool {
@@ -426,23 +429,18 @@ struct App {
     orphans: Vec<Running>,
 }
 
-#[derive(PartialEq)]
-enum Role {
-    User,
-    Assistant,
-    Error,
-}
-
-struct ChatMsg {
-    role: Role,
-    text: String,
-    /// Small grey line: what was sent along, or time and cost.
-    meta: String,
-}
+use ai::{ChatMsg, Conversation, Role};
 
 struct AiChat {
     open: bool,
     msgs: Vec<ChatMsg>,
+    /// Which saved conversation this chat is (None until the first question).
+    conv_id: Option<u64>,
+    /// Saved conversations, newest first.
+    history: Vec<Conversation>,
+    /// Showing the list of saved chats instead of the current one.
+    show_history: bool,
+    history_filter: String,
     input: String,
     input_id: Option<egui::Id>,
     /// Claude Code session, so follow-up questions keep the conversation.
@@ -461,6 +459,10 @@ impl AiChat {
         Self {
             open: false,
             msgs: vec![],
+            conv_id: None,
+            history: vec![],
+            show_history: false,
+            history_filter: String::new(),
             input: String::new(),
             input_id: None,
             session: None,
@@ -593,6 +595,7 @@ impl App {
             Some(s) if !s.conns.is_empty() || !s.scripts.is_empty() => {
                 app.next_id = s.next_id;
                 app.snippets = s.snippets;
+                app.ai.history = s.ai_chats;
                 app.max_rows = s.max_rows.max(1);
                 app.conns = s.conns.into_iter().map(|(id, c)| ConnEntry::new(id, c)).collect();
                 for (title, conn, text) in s.scripts {
@@ -1188,6 +1191,7 @@ impl eframe::App for App {
                 next_id: self.next_id,
                 snippets: self.snippets.clone(),
                 dark: self.dark,
+                ai_chats: self.ai.history.clone(),
             },
         );
     }
@@ -3808,12 +3812,62 @@ impl App {
                 sent.push("result rows");
             }
         }
+        // A reopened chat whose Claude session is gone: hand over the earlier messages instead.
+        if self.ai.session.is_none() && !self.ai.msgs.is_empty() {
+            parts.insert(0, format!("Earlier in this conversation:\n{}", ai::transcript(&self.ai.msgs, 12)));
+        }
         parts.push(format!("Question: {question}"));
         let meta = if sent.is_empty() { String::new() } else { format!("sent with: {}", sent.join(", ")) };
         self.ai.msgs.push(ChatMsg { role: Role::User, text: question, meta });
         self.ai.input.clear();
+        self.ai_store();
         let p = ai::ask(parts.join("\n\n"), system, self.ai.session.clone(), ctx.clone());
         self.ai.pending = Some((p, schema_for));
+    }
+
+    /// Save the current chat into the history (new entry on its first question).
+    fn ai_store(&mut self) {
+        if self.ai.msgs.is_empty() {
+            return;
+        }
+        let id = *self.ai.conv_id.get_or_insert_with(|| {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            t.max(self.ai.history.iter().map(|c| c.id + 1).max().unwrap_or(0))
+        });
+        // Keep the connection name it was first about.
+        let conn_name = self.ai.history.iter().find(|c| c.id == id).map(|c| c.conn_name.clone()).unwrap_or_else(|| {
+            self.current_conn().and_then(|cid| self.conns.iter().find(|c| c.id == cid)).map(|c| c.cfg.name.clone()).unwrap_or_default()
+        });
+        let c = Conversation {
+            id,
+            title: ai::title_of(&self.ai.msgs),
+            msgs: self.ai.msgs.clone(),
+            session: self.ai.session.clone(),
+            schema_for: self.ai.schema_sent_for,
+            conn_name,
+            updated: ai::now_secs(),
+        };
+        ai::upsert(&mut self.ai.history, c);
+    }
+
+    /// Start an empty chat (the current one is already saved).
+    fn ai_new_chat(&mut self) {
+        self.ai.msgs.clear();
+        self.ai.session = None;
+        self.ai.schema_sent_for = None;
+        self.ai.conv_id = None;
+        self.ai.show_history = false;
+    }
+
+    /// Reopen a saved chat to read it or keep going.
+    fn ai_open_chat(&mut self, id: u64) {
+        if let Some(c) = self.ai.history.iter().find(|c| c.id == id).cloned() {
+            self.ai.msgs = c.msgs;
+            self.ai.session = c.session;
+            self.ai.schema_sent_for = c.schema_for;
+            self.ai.conv_id = Some(c.id);
+            self.ai.show_history = false;
+        }
     }
 
     /// Pick up an answer when it arrives.
@@ -3840,7 +3894,87 @@ impl App {
                 let cost = r.cost_usd.map(|c| format!(" · ${c:.4}")).unwrap_or_default();
                 self.ai.msgs.push(ChatMsg { role: Role::Assistant, text: r.text, meta: format!("{}{cost}", fmt_dur(secs * 1000.0)) });
             }
-            Err(e) => self.ai.msgs.push(ChatMsg { role: Role::Error, text: e, meta: String::new() }),
+            Err(e) => {
+                // Claude no longer has that session (e.g. cleaned up): next question starts a fresh one,
+                // carrying the earlier messages as context.
+                let l = e.to_lowercase();
+                let gone = self.ai.session.is_some()
+                    && (l.contains("no conversation found") || (l.contains("session") && l.contains("not found")));
+                self.ai.msgs.push(ChatMsg { role: Role::Error, text: e, meta: String::new() });
+                if gone {
+                    self.ai.session = None;
+                    self.ai.schema_sent_for = None;
+                    self.ai.msgs.push(ChatMsg {
+                        role: Role::Assistant,
+                        text: "Claude no longer has the earlier session. Ask again: I'll pass along the messages above so it can continue.".into(),
+                        meta: "note".into(),
+                    });
+                }
+            }
+        }
+        self.ai_store();
+    }
+
+    /// The list of saved chats: search, reopen, delete.
+    fn ai_history_list(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.add(egui::TextEdit::singleline(&mut self.ai.history_filter).hint_text("🔍 Search chats…").desired_width(f32::INFINITY));
+        ui.add_space(4.0);
+        let now = ai::now_secs();
+        let filter = self.ai.history_filter.to_lowercase();
+        let busy = self.ai.pending.is_some();
+        let mut open = None;
+        let mut delete = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            if self.ai.history.is_empty() {
+                ui.label(RichText::new("No chats yet. Your conversations are kept here automatically.").weak());
+            }
+            for c in &self.ai.history {
+                // Search titles and the whole conversation text.
+                if !filter.is_empty()
+                    && !c.title.to_lowercase().contains(&filter)
+                    && !c.msgs.iter().any(|m| m.text.to_lowercase().contains(&filter))
+                {
+                    continue;
+                }
+                let current = self.ai.conv_id == Some(c.id);
+                let fill = if current { ui.visuals().selection.bg_fill.gamma_multiply(0.5) } else { ui.visuals().faint_bg_color };
+                let frame = egui::Frame::new().fill(fill).corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 6));
+                frame.show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        // Delete on the right first, so the title can take the rest of the width.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("🗑").on_hover_text("Delete this chat").clicked() {
+                                delete = Some(c.id);
+                            }
+                            let title = egui::Button::new(RichText::new(&c.title).strong()).frame(false).truncate();
+                            let resp = ui
+                                .with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(title))
+                                .inner
+                                .on_hover_text(if busy { "Wait for the current answer first" } else { "Open this chat" });
+                            if resp.clicked() && !busy {
+                                open = Some(c.id);
+                            }
+                        });
+                    });
+                    let asked = c.msgs.iter().filter(|m| m.role == Role::User).count();
+                    let place = if c.conn_name.is_empty() { String::new() } else { format!("{} · ", c.conn_name) };
+                    ui.label(RichText::new(format!("{place}{} · {asked} question(s)", ai::ago(now, c.updated))).weak().small());
+                });
+                ui.add_space(4.0);
+            }
+        });
+        if let Some(id) = open {
+            self.ai_open_chat(id);
+        }
+        if let Some(id) = delete {
+            self.ai.history.retain(|c| c.id != id);
+            if self.ai.conv_id == Some(id) && !busy {
+                self.ai_new_chat();
+                self.ai.show_history = true;
+            }
+            ux::notify("Chat deleted", false);
         }
     }
 
@@ -3849,18 +3983,23 @@ impl App {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("🤖 AI Assistant").strong());
-            ui.label(RichText::new("· Claude Code").weak().small());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("✖").on_hover_text("Hide").clicked() {
                     self.ai.open = false;
                 }
-                if ui.add_enabled(self.ai.pending.is_none(), egui::Button::new("New chat").small()).clicked() {
-                    self.ai.msgs.clear();
-                    self.ai.session = None;
-                    self.ai.schema_sent_for = None;
+                if ui.add_enabled(self.ai.pending.is_none(), egui::Button::new("➕ New chat").small()).clicked() {
+                    self.ai_new_chat();
+                }
+                let label = format!("🕘 Chats ({})", self.ai.history.len());
+                if ui.add(egui::Button::selectable(self.ai.show_history, label).small()).on_hover_text("Earlier conversations").clicked() {
+                    self.ai.show_history = !self.ai.show_history;
                 }
             });
         });
+        if self.ai.show_history {
+            self.ai_history_list(ui);
+            return;
+        }
         ui.label(RichText::new("Runs your local Claude Code. It only sees what is ticked below and can't run anything itself.").weak().small());
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.ai.send_schema, "Table structure").on_hover_text("Table and column names of the current connection (sent once per chat)");

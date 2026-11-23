@@ -106,6 +106,101 @@ fn parse(stdout: &str) -> Option<Result<Reply, String>> {
     }))
 }
 
+// ---------------------------------------------------------------- saved conversations
+
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Role {
+    User,
+    Assistant,
+    Error,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ChatMsg {
+    pub role: Role,
+    pub text: String,
+    /// Small grey line: what was sent along, or time and cost.
+    pub meta: String,
+}
+
+/// A saved chat, so it can be found and continued later.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Conversation {
+    pub id: u64,
+    pub title: String,
+    pub msgs: Vec<ChatMsg>,
+    /// Claude Code session to continue it with.
+    pub session: Option<String>,
+    /// Connection whose table structure Claude already has in that session.
+    pub schema_for: Option<u64>,
+    /// Name of the connection it was about (for the list).
+    pub conn_name: String,
+    /// Last change, seconds since 1970.
+    pub updated: u64,
+}
+
+/// Keep at most this many saved chats.
+pub const MAX_CHATS: usize = 100;
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// The chat's title: its first question, shortened.
+pub fn title_of(msgs: &[ChatMsg]) -> String {
+    let q = msgs.iter().find(|m| m.role == Role::User).map_or("New chat", |m| m.text.as_str());
+    let one: String = q.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > 60 { one.chars().take(57).collect::<String>() + "…" } else { one }
+}
+
+/// Insert or update a chat in the list, newest first, capped at MAX_CHATS.
+pub fn upsert(history: &mut Vec<Conversation>, c: Conversation) {
+    history.retain(|h| h.id != c.id);
+    history.insert(0, c);
+    history.sort_by(|a, b| b.updated.cmp(&a.updated));
+    history.truncate(MAX_CHATS);
+}
+
+/// "just now", "5 min ago", "3 h ago", "yesterday", "4 days ago", else the date (YYYY-MM-DD).
+pub fn ago(now: u64, then: u64) -> String {
+    let s = now.saturating_sub(then);
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", s / 60),
+        3600..=86_399 => format!("{} h ago", s / 3600),
+        86_400..=172_799 => "yesterday".into(),
+        172_800..=604_799 => format!("{} days ago", s / 86_400),
+        _ => {
+            // Days since 1970 to a calendar date (proleptic Gregorian).
+            let z = (then / 86_400) as i64 + 719_468;
+            let era = z.div_euclid(146_097);
+            let doe = z - era * 146_097;
+            let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            let mp = (5 * doy + 2) / 153;
+            let d = doy - (153 * mp + 2) / 5 + 1;
+            let m = if mp < 10 { mp + 3 } else { mp - 9 };
+            let y = yoe + era * 400 + i64::from(m <= 2);
+            format!("{y:04}-{m:02}-{d:02}")
+        }
+    }
+}
+
+/// The earlier messages as text, for when Claude's own session is gone (last `n`, each shortened).
+pub fn transcript(msgs: &[ChatMsg], n: usize) -> String {
+    let start = msgs.len().saturating_sub(n);
+    msgs[start..]
+        .iter()
+        .filter(|m| m.role != Role::Error)
+        .map(|m| {
+            let who = if m.role == Role::User { "User" } else { "Assistant" };
+            let text: String = m.text.chars().take(1500).collect();
+            format!("{who}: {text}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
 /// Split an answer into plain text and ```code``` blocks: (is_code, language, text).
 pub fn segments(text: &str) -> Vec<(bool, String, String)> {
     let mut out = vec![];
@@ -138,5 +233,25 @@ mod tests {
         let s = segments("Try this:\n```sql\nSELECT 1;\n```\nDone.");
         assert_eq!(s.len(), 3);
         assert_eq!((s[1].0, s[1].1.as_str(), s[1].2.as_str()), (true, "sql", "SELECT 1;"));
+    }
+
+    #[test]
+    fn saves_and_lists_chats() {
+        let m = |role, t: &str| ChatMsg { role, text: t.into(), meta: String::new() };
+        let msgs = vec![m(Role::User, "  Which   city has most revenue? "), m(Role::Assistant, "Dublin"), m(Role::Error, "x")];
+        assert_eq!(title_of(&msgs), "Which city has most revenue?");
+        assert_eq!(title_of(&[]), "New chat");
+        assert_eq!(transcript(&msgs, 10), "User:   Which   city has most revenue? \n\nAssistant: Dublin");
+
+        let conv = |id, updated| Conversation { id, title: String::new(), msgs: vec![], session: None, schema_for: None, conn_name: String::new(), updated };
+        let mut h = vec![];
+        upsert(&mut h, conv(1, 10));
+        upsert(&mut h, conv(2, 20));
+        upsert(&mut h, conv(1, 30)); // updating moves it to the top, no duplicate
+        assert_eq!(h.iter().map(|c| c.id).collect::<Vec<_>>(), [1, 2]);
+
+        assert_eq!(ago(1000, 1000), "just now");
+        assert_eq!(ago(10_000, 10_000 - 7200), "2 h ago");
+        assert_eq!(ago(2_000_000_000, 1_700_000_000), "2023-11-14");
     }
 }
