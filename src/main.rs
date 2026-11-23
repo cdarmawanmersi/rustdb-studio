@@ -260,6 +260,8 @@ struct SqlTab {
     running: Option<Running>,
     /// Total response time of the last run.
     last_ms: Option<f64>,
+    /// Statements waiting for "Run on Production?" confirmation.
+    confirm: Option<Vec<String>>,
 }
 
 type QueryOutcome = (String, Result<QueryResult, String>, f64);
@@ -364,6 +366,10 @@ struct App {
     /// Frames spent checking the restored window size (see `rescue_window`).
     window_checked: u8,
     ai: AiChat,
+    /// Closing was asked for while transactions are open: show the "uncommitted changes" dialog.
+    exit_prompt: bool,
+    /// The person chose what to do with open transactions; let the window close.
+    allow_close: bool,
 }
 
 #[derive(PartialEq)]
@@ -518,6 +524,8 @@ impl App {
             last_ms: None,
             window_checked: 0,
             ai: AiChat::new(),
+            exit_prompt: false,
+            allow_close: false,
         };
         match saved {
             Some(s) if !s.conns.is_empty() || !s.scripts.is_empty() => {
@@ -719,6 +727,7 @@ fn new_sql_tab(title: String, conn: Option<u64>, text: String) -> SqlTab {
         edit_id: None,
         running: None,
         last_ms: None,
+        confirm: None,
     }
 }
 
@@ -741,7 +750,17 @@ fn start_sql(ctx: &egui::Context, t: &mut SqlTab, c: &mut ConnEntry, max_rows: u
             .collect()
     };
     let stmts: Vec<String> = chosen.iter().map(|&(s, e)| t.text[s..e].trim().to_string()).collect();
+    // On Production, anything that may change data or schema waits for a confirmation first.
+    if needs_confirmation(c.cfg.env, &stmts) {
+        t.confirm = Some(stmts);
+        return;
+    }
     spawn_queries(ctx, t, c, stmts, max_rows, None);
+}
+
+/// True when running these statements on this kind of server should be confirmed first.
+fn needs_confirmation(env: db::Env, stmts: &[String]) -> bool {
+    env == db::Env::Production && stmts.iter().any(|s| !db::is_read_only(s))
 }
 
 /// Run statements on a background thread. `replace` = re-fetch result tab N with a bigger limit.
@@ -1037,6 +1056,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| self.editor_area(ui, &mut actions));
 
         self.dialogs(&ctx, &mut actions);
+        self.exit_guard(ui);
         for a in actions {
             self.apply(a);
         }
@@ -1044,6 +1064,72 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Closing the window with uncommitted manual-commit changes asks what to do with them
+    /// (the server would silently roll them back otherwise).
+    fn exit_guard(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let open: Vec<(u64, String, usize)> =
+            self.conns.iter().filter(|c| c.tx_open).map(|c| (c.id, c.cfg.name.clone(), c.tx_count)).collect();
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && !self.allow_close && !open.is_empty() && self.shot.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.exit_prompt = true;
+        }
+        if !self.exit_prompt {
+            return;
+        }
+        if open.is_empty() {
+            self.exit_prompt = false;
+            return;
+        }
+        let mut choice: Option<Option<bool>> = None; // Some(Some(commit)) = finish and close, Some(None) = stay
+        let modal = egui::Modal::new(ui.make_persistent_id("exit_guard")).show(&ctx, |ui| {
+            ui.set_max_width(480.0);
+            ui.heading("Uncommitted changes");
+            ui.label("These connections have changes that are not committed yet:");
+            for (_, name, n) in &open {
+                ui.label(RichText::new(format!("● {name}: {n} pending change(s)")).color(ACCENT));
+            }
+            ui.label("If you close without committing, the database throws them away.");
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("✔ Commit all and close").color(OK_COLOR)).clicked() {
+                    choice = Some(Some(true));
+                }
+                if ui.button(RichText::new("↩ Roll back all and close").color(ERR_COLOR)).clicked() {
+                    choice = Some(Some(false));
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(None);
+                }
+            });
+        });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(None);
+        }
+        match choice {
+            Some(Some(commit)) => {
+                let mut failed = vec![];
+                for (id, name, _) in &open {
+                    if let Some(c) = self.conn_mut(*id) {
+                        if let Err(e) = c.end_tx(commit) {
+                            failed.push(format!("{name}: {e}"));
+                        }
+                    }
+                }
+                self.exit_prompt = false;
+                if failed.is_empty() {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    self.status = format!("Not closing — {}", failed.join("; "));
+                }
+            }
+            Some(None) => self.exit_prompt = false,
+            None => {}
+        }
+    }
+
     /// If the app was closed while minimized, the saved window is 0×0 and off-screen
     /// (Windows parks minimized windows at -32000). Put it back to a normal size and place.
     fn rescue_window(&mut self, ctx: &egui::Context) {
@@ -1789,6 +1875,66 @@ fn sql_editor(
                 t.log.push((false, "Pick a connection for this script first.".into()));
                 t.show_log = true;
             }
+        }
+    }
+
+    // "Run on Production?" — shown until the person decides.
+    if let Some(stmts) = t.confirm.clone() {
+        let c = t.conn.and_then(|id| conns.iter().find(|c| c.id == id));
+        let name = c.map(|c| c.cfg.name.clone()).unwrap_or_default();
+        let manual = c.is_some_and(|c| !c.auto_commit);
+        let mut choice = None;
+        let modal = egui::Modal::new(ui.make_persistent_id(("confirm_prod", tab_index))).show(ui.ctx(), |ui| {
+            ui.set_max_width(560.0);
+            ui.horizontal(|ui| {
+                env_badge(ui, db::Env::Production);
+                ui.heading("Run on Production?");
+            });
+            ui.label(format!("These statements may change data or structure on \"{name}\":"));
+            egui::Frame::new().fill(Color32::from_rgb(12, 12, 14)).inner_margin(6.0).corner_radius(4.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                    for s in stmts.iter().filter(|s| !db::is_read_only(s)).take(10) {
+                        let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                        ui.add(egui::Label::new(sql_layout(&one)).wrap());
+                    }
+                });
+            });
+            ui.label(
+                RichText::new(if manual {
+                    "Manual commit is on: nothing is permanent until you press Commit."
+                } else {
+                    "Auto-commit is on: changes are saved immediately and can't be rolled back."
+                })
+                .color(if manual { OK_COLOR } else { ACCENT }),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let run = egui::Button::new(RichText::new("Run on Production").strong().color(Color32::WHITE))
+                    .fill(env_color(db::Env::Production));
+                if ui.add(run).clicked() {
+                    choice = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    choice = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && choice.is_none() {
+            choice = Some(false); // Escape or a click outside cancels.
+        }
+        match choice {
+            Some(true) => {
+                t.confirm = None;
+                if let Some(c) = t.conn.and_then(|id| conns.iter_mut().find(|c| c.id == id)) {
+                    spawn_queries(&ui.ctx().clone(), t, c, stmts, max_rows, None);
+                }
+            }
+            Some(false) => {
+                t.confirm = None;
+                t.log.push((true, "Cancelled: nothing was run on Production.".into()));
+                t.show_log = true;
+            }
+            None => {}
         }
     }
 
@@ -2925,6 +3071,16 @@ mod tests {
         e.tx_open = true;
         e.end_tx(true).unwrap();
         assert_eq!(read(e.live.as_mut().unwrap()), "b");
+    }
+
+    #[test]
+    fn production_asks_before_changing_data() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(needs_confirmation(db::Env::Production, &s(&["select 1", "delete from t"])));
+        assert!(needs_confirmation(db::Env::Production, &s(&["drop table t"])));
+        assert!(!needs_confirmation(db::Env::Production, &s(&["select * from t", "with a as (select 1) select * from a"])));
+        assert!(!needs_confirmation(db::Env::Development, &s(&["delete from t"])));
+        assert!(!needs_confirmation(db::Env::Test, &s(&["update t set a = 1"])));
     }
 
     #[test]
