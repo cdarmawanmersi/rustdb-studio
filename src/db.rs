@@ -53,7 +53,36 @@ impl Kind {
     }
 }
 
+/// What kind of server this is; Production gets manual commit and red warnings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Env {
+    #[default]
+    Development,
+    Test,
+    Production,
+}
+
+impl Env {
+    pub const ALL: [Env; 3] = [Env::Development, Env::Test, Env::Production];
+    pub fn label(self) -> &'static str {
+        match self {
+            Env::Development => "Development",
+            Env::Test => "Test",
+            Env::Production => "Production",
+        }
+    }
+    pub fn tag(self) -> &'static str {
+        match self {
+            Env::Development => "DEV",
+            Env::Test => "TEST",
+            Env::Production => "PROD",
+        }
+    }
+}
+
+// Old saved connections lack the newer fields; `default` fills them in.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConnConfig {
     pub name: String,
     pub kind: Kind,
@@ -65,6 +94,9 @@ pub struct ConnConfig {
     pub save_password: bool,
     /// SQLite file path.
     pub path: String,
+    pub env: Env,
+    /// Start in auto-commit mode. Production connections default to manual commit.
+    pub auto_commit: bool,
 }
 
 impl Default for ConnConfig {
@@ -79,6 +111,8 @@ impl Default for ConnConfig {
             password: String::new(),
             save_password: true,
             path: String::new(),
+            env: Env::Development,
+            auto_commit: true,
         }
     }
 }
@@ -255,27 +289,31 @@ impl Conn {
                 let head = leading_keyword(sql);
                 // A plain SELECT runs through a cursor so only `limit + 1` rows ever leave the server
                 // (simple_query alone downloads the whole table before we can cut it).
-                // ponytail: inside the person's own BEGIN…COMMIT we skip the cursor to not disturb their transaction.
+                // Inside an open transaction (manual commit) a savepoint keeps the person's pending changes safe.
                 let cursorable = matches!(head.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE")
                     && limit != usize::MAX
-                    && !*in_tx
                     && !sql.to_ascii_uppercase().contains(" INTO ");
                 if cursorable {
                     let body = sql.trim().trim_end_matches(';');
+                    let (open, close, undo) = if *in_tx {
+                        ("SAVEPOINT rdb_sp", "CLOSE rdb_cursor; RELEASE SAVEPOINT rdb_sp", "ROLLBACK TO SAVEPOINT rdb_sp")
+                    } else {
+                        ("BEGIN READ ONLY", "CLOSE rdb_cursor; COMMIT", "ROLLBACK")
+                    };
                     let script = format!(
-                        "BEGIN READ ONLY; DECLARE rdb_cursor NO SCROLL CURSOR FOR {body}\n; FETCH FORWARD {} FROM rdb_cursor",
+                        "{open}; DECLARE rdb_cursor NO SCROLL CURSOR FOR {body}\n; FETCH FORWARD {} FROM rdb_cursor",
                         limit.saturating_add(1)
                     );
                     match db.simple_query(&script) {
                         Ok(msgs) => {
-                            let _ = db.simple_query("CLOSE rdb_cursor; COMMIT");
+                            let _ = db.simple_query(close);
                             collect_pg(msgs, limit, &mut out);
                             out.affected = None;
                             return Ok(out);
                         }
                         // Not cursor-friendly (e.g. a data-changing WITH): undo and run it plainly below.
                         Err(_) => {
-                            let _ = db.simple_query("ROLLBACK");
+                            let _ = db.simple_query(undo);
                         }
                     }
                 }
@@ -318,6 +356,14 @@ impl Conn {
             Conn::Sqlite(_) => Kind::Sqlite,
             Conn::Postgres(..) => Kind::Postgres,
             Conn::MySql(_) => Kind::MySql,
+        }
+    }
+
+    /// Statement that opens a transaction on this engine.
+    pub fn begin_sql(&self) -> &'static str {
+        match self {
+            Conn::MySql(_) => "START TRANSACTION",
+            _ => "BEGIN",
         }
     }
 

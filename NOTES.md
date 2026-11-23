@@ -16,6 +16,7 @@ State and decisions so a new session can pick up without re-reading history.
 - **PostgreSQL big tables**: read-only SELECT/WITH/VALUES/TABLE run as `BEGIN READ ONLY; DECLARE rdb_cursor …; FETCH limit+1`, so only the shown rows leave the server. Skipped inside the user's own transaction (flag on `Conn::Postgres`). Falls back to plain `simple_query` on error.
 - **Fetch next N**: re-runs a read-only statement with a bigger limit and replaces that result tab (`Grid.source`).
 - **Response time**: f64 ms everywhere; `fmt_dur`, `dur_color`, `dur_badge`; shown on result tabs, results footer and status bar.
+- **Environments & commit mode**: `ConnConfig.env` (Development / Test / Production, `#[serde(default)]` so old saves load) and `ConnConfig.auto_commit` (Production defaults to manual). Runtime state on `ConnEntry`: `auto_commit` (toolbar switch), `tx_open`, `tx_count`. In manual mode `spawn_queries` sends `BEGIN`/`START TRANSACTION` before the first non-read-only statement (reads never open a transaction); `note_statement` tracks typed BEGIN/COMMIT/ROLLBACK; `end_tx` commits/rolls back. Table-data saves join the open transaction behind `SAVEPOINT rdb_save`. Disconnect / Refresh / editing the connection are refused while a transaction is open. PG cursor fetch inside a transaction uses `SAVEPOINT rdb_sp`. Test/Prod show coloured tags (tree, tabs, toolbar) and a coloured editor border.
 - **Table data editing**: only tables with a primary key; changes saved as DELETE/UPDATE/INSERT in one transaction (`save_changes`, unit-tested).
 - **Persistence**: eframe storage key `"state"` (connections, open scripts, fetch size). Passwords kept only if "Save password" is ticked.
 
@@ -29,4 +30,4 @@ State and decisions so a new session can pick up without re-reading history.
 
 ## Not done yet
 
-TLS/SSL connections, SSH tunnels, ER diagrams, data import, keeping a PG cursor open between "fetch next" pages, MySQL server-side early stop (it still streams past the limit, in the background).
+Warning on app exit while a manual transaction is open (the server rolls it back), confirm-before-execute on Production, TLS/SSL connections, SSH tunnels, ER diagrams, data import, keeping a PG cursor open between "fetch next" pages, MySQL server-side early stop (it still streams past the limit, in the background).

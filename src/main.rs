@@ -74,10 +74,16 @@ struct ConnEntry {
     columns: HashMap<(String, String), Vec<ColumnInfo>>,
     /// A background query holds the connection right now.
     busy: bool,
+    /// Current commit mode (starts from the connection's setting; the toolbar can switch it).
+    auto_commit: bool,
+    /// Manual commit: a transaction is open with `tx_count` changing statements waiting.
+    tx_open: bool,
+    tx_count: usize,
 }
 
 impl ConnEntry {
     fn new(id: u64, cfg: ConnConfig) -> Self {
+        let auto_commit = cfg.auto_commit;
         Self {
             id,
             cfg,
@@ -87,7 +93,30 @@ impl ConnEntry {
             tables: HashMap::new(),
             columns: HashMap::new(),
             busy: false,
+            auto_commit,
+            tx_open: false,
+            tx_count: 0,
         }
+    }
+    /// Track transaction state from a statement that just ran.
+    fn note_statement(&mut self, sql: &str) {
+        let head = db::leading_keyword(sql);
+        match head.as_str() {
+            "BEGIN" | "START" => self.tx_open = true,
+            "COMMIT" | "END" | "ABORT" => (self.tx_open, self.tx_count) = (false, 0),
+            "ROLLBACK" if !sql.to_ascii_uppercase().contains(" TO ") => (self.tx_open, self.tx_count) = (false, 0),
+            _ if self.tx_open && !db::is_read_only(sql) => self.tx_count += 1,
+            _ => {}
+        }
+    }
+    /// Commit or roll back the open transaction.
+    fn end_tx(&mut self, commit: bool) -> Result<(), String> {
+        let Some(live) = self.live.as_mut() else { return Err("Not connected.".into()) };
+        let r = live.query(if commit { "COMMIT" } else { "ROLLBACK" }, 0);
+        // Even a failed COMMIT ends the transaction on the server (it rolls back).
+        self.tx_open = false;
+        self.tx_count = 0;
+        r.map(|_| ())
     }
     fn connect(&mut self) -> bool {
         if self.live.is_some() {
@@ -115,6 +144,9 @@ impl ConnEntry {
         self.schemas = None;
         self.tables.clear();
         self.columns.clear();
+        // Closing the connection rolls back anything not committed.
+        self.tx_open = false;
+        self.tx_count = 0;
     }
 }
 
@@ -300,6 +332,9 @@ enum Action {
     DeleteConn(u64),
     NewConn,
     CloseTab(usize),
+    /// Commit (true) or roll back (false) the open transaction.
+    EndTx(u64, bool),
+    SetAutoCommit(u64, bool),
 }
 
 struct App {
@@ -457,7 +492,8 @@ impl App {
                 };
                 let id = app.add_conn(cfg);
                 app.apply(Action::Connect(id));
-                app.apply(Action::NewSql(Some(id), SAMPLE_SQL.into(), true));            }
+                app.apply(Action::NewSql(Some(id), SAMPLE_SQL.into(), true));
+            }
         }
         app
     }
@@ -520,6 +556,42 @@ impl App {
             }
             Action::Disconnect(id) | Action::Refresh(id) if self.conns.iter().any(|c| c.id == id && c.busy) => {
                 self.status = "A query is still running on this connection — wait for it or press Cancel.".into();
+            }
+            Action::Disconnect(id) | Action::Refresh(id) if self.conns.iter().any(|c| c.id == id && c.tx_open) => {
+                self.status = "Uncommitted changes are open on this connection — press Commit or Rollback first.".into();
+            }
+            Action::EndTx(id, commit) => {
+                if let Some(c) = self.conn_mut(id) {
+                    let n = c.tx_count;
+                    let name = c.cfg.name.clone();
+                    self.status = match (c.end_tx(commit), commit) {
+                        (Ok(()), true) => format!("Committed {n} change(s) on {name}"),
+                        (Ok(()), false) => format!("Rolled back {n} change(s) on {name}"),
+                        (Err(e), _) => format!("{} failed on {name}: {e}", if commit { "Commit" } else { "Rollback" }),
+                    };
+                }
+                // Data tabs re-read so they show what the database really holds now.
+                for t in &mut self.tabs {
+                    if let Tab::Table(t) = t {
+                        if t.conn == id {
+                            t.reload = true;
+                        }
+                    }
+                }
+            }
+            Action::SetAutoCommit(id, on) => {
+                if let Some(c) = self.conn_mut(id) {
+                    if c.tx_open {
+                        self.status = "Commit or roll back the open transaction before switching mode.".into();
+                    } else {
+                        c.auto_commit = on;
+                        self.status = format!(
+                            "{}: {}",
+                            c.cfg.name,
+                            if on { "auto-commit (every statement is saved at once)" } else { "manual commit (press Commit to save)" }
+                        );
+                    }
+                }
             }
             Action::Disconnect(id) => {
                 if let Some(c) = self.conn_mut(id) {
@@ -630,10 +702,22 @@ fn spawn_queries(
     let mut conn = c.live.take().unwrap();
     c.busy = true;
     let cancel = conn.cancel_handle(&c.cfg);
+    // Manual commit: open a transaction before the first statement that changes something.
+    // Reads alone never open one, so a SELECT doesn't leave a transaction hanging.
+    let begin = (!c.auto_commit && !c.tx_open && stmts.iter().any(|s| !db::is_read_only(s))).then(|| conn.begin_sql());
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let mut outs = vec![];
+        if let Some(b) = begin {
+            if let Err(e) = conn.query(b, 0) {
+                outs.push((b.to_string(), Err(e), 0.0));
+                let _ = tx.send((conn, outs));
+                ctx.request_repaint();
+                return;
+            }
+            outs.push((b.to_string(), Ok(QueryResult::default()), 0.0));
+        }
         for sql in stmts {
             let start = Instant::now();
             let r = conn.query(&sql, max_rows);
@@ -659,7 +743,7 @@ fn finish_sql(t: &mut SqlTab, conns: &mut [ConnEntry], history: &mut Vec<History
         Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
     };
     let run = t.running.take().unwrap();
-    let c = conns.iter_mut().find(|c| c.id == run.conn_id);
+    let mut c = conns.iter_mut().find(|c| c.id == run.conn_id);
     let Some((conn, outs)) = got else {
         // The worker crashed and took the connection with it; reconnect on next use.
         if let Some(c) = c {
@@ -709,6 +793,17 @@ fn finish_sql(t: &mut SqlTab, conns: &mut [ConnEntry], history: &mut Vec<History
         schema_changed |= ["CREATE", "DROP", "ALTER", "RENAME", "TRUNCATE"].contains(&first.as_str());
         history.push(HistoryItem { conn: name.clone(), sql: sql.clone(), ms, ok: r.is_ok() });
         let short: String = sql.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
+        if r.is_ok() {
+            if let Some(c) = c.as_deref_mut() {
+                let was_open = c.tx_open;
+                c.note_statement(&sql);
+                if !was_open && c.tx_open && !c.auto_commit {
+                    t.log.push((true, "Transaction started (manual commit) — press Commit to save or Rollback to undo.".into()));
+                    t.show_log = true;
+                    continue;
+                }
+            }
+        }
         match r {
             Ok(r) if r.columns.is_empty() => {
                 t.log.push((true, format!("{short} — {} row(s) affected in {}", r.affected.unwrap_or(0), fmt_dur(ms))));
@@ -725,7 +820,13 @@ fn finish_sql(t: &mut SqlTab, conns: &mut [ConnEntry], history: &mut Vec<History
             }
             Err(e) => {
                 let e = if run.cancelled { format!("cancelled ({e})") } else { e };
-                t.log.push((false, format!("{short} — {e}")));
+                // PostgreSQL refuses everything after an error inside a transaction until it is rolled back.
+                let hint = if c.as_ref().is_some_and(|c| c.tx_open && c.cfg.kind == Kind::Postgres) {
+                    " — the open transaction must be rolled back before running more statements"
+                } else {
+                    ""
+                };
+                t.log.push((false, format!("{short} — {e}{hint}")));
                 t.show_log = true;
             }
         }
@@ -771,6 +872,20 @@ fn dur_color(ms: f64) -> Color32 {
     } else {
         ERR_COLOR
     }
+}
+
+fn env_color(env: db::Env) -> Color32 {
+    match env {
+        db::Env::Development => OK_COLOR,
+        db::Env::Test => ACCENT,
+        db::Env::Production => Color32::from_rgb(235, 80, 80),
+    }
+}
+
+/// Small coloured "DEV" / "TEST" / "PROD" tag.
+fn env_badge(ui: &mut egui::Ui, env: db::Env) {
+    let text = RichText::new(format!(" {} ", env.tag())).strong().small().color(Color32::BLACK).background_color(env_color(env));
+    ui.label(text).on_hover_text(format!("{} connection", env.label()));
 }
 
 /// "⏱ 9.4 ms" badge.
@@ -930,6 +1045,19 @@ impl App {
                     if ui.button("✏ Edit connection…").clicked() {
                         actions.push(Action::EditConn(id));
                     }
+                    ui.separator();
+                    let c = self.conns.iter().find(|c| c.id == id);
+                    let open = c.is_some_and(|c| c.tx_open);
+                    if ui.add_enabled(open, egui::Button::new("✔ Commit")).clicked() {
+                        actions.push(Action::EndTx(id, true));
+                    }
+                    if ui.add_enabled(open, egui::Button::new("↩ Rollback")).clicked() {
+                        actions.push(Action::EndTx(id, false));
+                    }
+                    let mut auto = c.is_some_and(|c| c.auto_commit);
+                    if ui.add_enabled(!open, egui::Checkbox::new(&mut auto, "Auto-commit")).changed() {
+                        actions.push(Action::SetAutoCommit(id, auto));
+                    }
                 });
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -957,6 +1085,43 @@ impl App {
             }
             if ui.button("🕘 History").clicked() {
                 self.show_history = !self.show_history;
+            }
+            // Transaction controls for the connection of the open tab.
+            if let Some(c) = cur_conn.and_then(|id| self.conns.iter().find(|c| c.id == id)) {
+                ui.separator();
+                env_badge(ui, c.cfg.env);
+                ui.label(RichText::new(&c.cfg.name).weak());
+                let id = c.id;
+                let locked = c.tx_open || c.busy;
+                ui.add_enabled_ui(!locked, |ui| {
+                    if ui
+                        .selectable_label(c.auto_commit, "⚡ Auto-commit")
+                        .on_hover_text("Every statement is saved to the database immediately")
+                        .on_disabled_hover_text("Commit or roll back first")
+                        .clicked()
+                    {
+                        actions.push(Action::SetAutoCommit(id, true));
+                    }
+                    if ui
+                        .selectable_label(!c.auto_commit, "🔒 Manual commit")
+                        .on_hover_text("Changes stay in a transaction until you press Commit (or Rollback)")
+                        .on_disabled_hover_text("Commit or roll back first")
+                        .clicked()
+                    {
+                        actions.push(Action::SetAutoCommit(id, false));
+                    }
+                });
+                if c.tx_open {
+                    ui.label(RichText::new(format!("● {} pending", c.tx_count)).strong().color(ACCENT))
+                        .on_hover_text("Changes made in this transaction are not saved until you commit");
+                    let enabled = !c.busy;
+                    if ui.add_enabled(enabled, egui::Button::new(RichText::new("✔ Commit").color(OK_COLOR))).clicked() {
+                        actions.push(Action::EndTx(id, true));
+                    }
+                    if ui.add_enabled(enabled, egui::Button::new(RichText::new("↩ Rollback").color(ERR_COLOR))).clicked() {
+                        actions.push(Action::EndTx(id, false));
+                    }
+                }
             }
         });
     }
@@ -1007,6 +1172,18 @@ impl App {
             ui.horizontal(|ui| {
                 for i in 0..self.tabs.len() {
                     let title = self.tabs[i].title(&self.conns);
+                    // Tabs on Test / Production connections take that connection's colour.
+                    let conn = match &self.tabs[i] {
+                        Tab::Sql(t) => t.conn,
+                        Tab::Table(t) => Some(t.conn),
+                    };
+                    let env = conn.and_then(|id| self.conns.iter().find(|c| c.id == id)).map(|c| c.cfg.env);
+                    let title = match env {
+                        Some(e @ (db::Env::Test | db::Env::Production)) => {
+                            RichText::new(format!("{title} · {}", e.tag())).color(env_color(e))
+                        }
+                        _ => RichText::new(title),
+                    };
                     let resp = ui.selectable_label(self.active == i, title);
                     if resp.clicked() {
                         self.active = i;
@@ -1088,11 +1265,20 @@ impl App {
                     });
                 });
             });
-            if save {
+            let pending = self.dialog.as_ref().and_then(|d| d.id).is_some_and(|id| {
+                self.conns.iter().any(|c| c.id == id && (c.tx_open || c.busy))
+            });
+            if save && pending {
+                // Saving reconnects, which would throw away uncommitted changes.
+                if let Some(d) = self.dialog.as_mut() {
+                    d.test = Some(Err("Commit or roll back the open transaction (or wait for the running query) before changing this connection.".into()));
+                }
+            } else if save {
                 let d = self.dialog.take().unwrap();
                 match d.id {
                     Some(id) => {
                         if let Some(c) = self.conn_mut(id) {
+                            c.auto_commit = d.cfg.auto_commit;
                             c.cfg = d.cfg;
                             c.disconnect();
                             c.error = None;
@@ -1164,6 +1350,30 @@ fn connection_form(ui: &mut egui::Ui, cfg: &mut ConnConfig) {
         ui.label("Connection name");
         ui.text_edit_singleline(&mut cfg.name);
         ui.end_row();
+        ui.label("Environment");
+        ui.horizontal(|ui| {
+            let before = cfg.env;
+            for e in db::Env::ALL {
+                let text = RichText::new(e.label()).color(env_color(e));
+                ui.selectable_value(&mut cfg.env, e, text);
+            }
+            // Production defaults to manual commit; Development and Test to auto-commit.
+            if before != cfg.env {
+                cfg.auto_commit = cfg.env != db::Env::Production;
+            }
+        });
+        ui.end_row();
+        ui.label("Commit mode");
+        ui.horizontal(|ui| {
+            ui.radio_value(&mut cfg.auto_commit, true, "Auto-commit");
+            ui.radio_value(&mut cfg.auto_commit, false, "Manual commit");
+        });
+        ui.end_row();
+        if cfg.env == db::Env::Production && cfg.auto_commit {
+            ui.label("");
+            ui.colored_label(ACCENT, "⚠ Production with auto-commit: every change is saved immediately.");
+            ui.end_row();
+        }
         if cfg.kind == Kind::Sqlite {
             ui.label("Database file");
             ui.horizontal(|ui| {
@@ -1218,7 +1428,12 @@ fn conn_tree(ui: &mut egui::Ui, c: &mut ConnEntry, filter: &str, actions: &mut V
         Kind::Postgres => "🐘",
         Kind::MySql => "🐬",
     };
-    let header = egui::CollapsingHeader::new(format!("{dot} {icon} {}", c.cfg.name))
+    let pending = if c.tx_open { format!("  ● {} pending", c.tx_count) } else { String::new() };
+    let label = match c.cfg.env {
+        db::Env::Development => RichText::new(format!("{dot} {icon} {}{pending}", c.cfg.name)),
+        e => RichText::new(format!("{dot} {icon} {}  [{}]{pending}", c.cfg.name, e.tag())).color(env_color(e)),
+    };
+    let header = egui::CollapsingHeader::new(label)
         .id_salt(("conn", id))
         .default_open(c.live.is_some())
         .show(ui, |ui| {
@@ -1474,6 +1689,10 @@ fn sql_editor(
                     ui.selectable_value(&mut t.conn, Some(*id), n);
                 }
             });
+        if let Some(c) = t.conn.and_then(|id| conns.iter().find(|c| c.id == id)) {
+            env_badge(ui, c.cfg.env);
+            ui.label(RichText::new(if c.auto_commit { "auto-commit" } else { "manual commit" }).weak().small());
+        }
         ui.separator();
         if ui.button("🗑 Clear").clicked() {
             t.text.clear();
@@ -1524,6 +1743,7 @@ fn sql_editor(
         }
     }
 
+    let env = t.conn.and_then(|id| conns.iter().find(|c| c.id == id)).map(|c| c.cfg.env);
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
         let mut job = sql_layout(buf.as_str());
         job.wrap.max_width = wrap;
@@ -1541,6 +1761,15 @@ fn sql_editor(
                 .hint_text("Write SQL here…  (Ctrl+Space for suggestions)")
                 .layouter(&mut layouter)
                 .show(ui);
+            // A coloured frame reminds which kind of server this script talks to.
+            if let Some(e @ (db::Env::Test | db::Env::Production)) = env {
+                ui.painter().rect_stroke(
+                    out.response.rect,
+                    2.0,
+                    egui::Stroke::new(2.0, env_color(e)),
+                    egui::StrokeKind::Inside,
+                );
+            }
             if let Some(r) = out.cursor_range {
                 t.cursor = r.primary.index.0;
             }
@@ -1992,6 +2221,9 @@ fn table_editor(ui: &mut egui::Ui, t: &mut TableTab, c: &mut ConnEntry, max_rows
         ui.colored_label(ERR_COLOR, c.error.clone().unwrap_or_default());
         return;
     }
+    // Manual commit (or a transaction the person opened): table edits join it instead of committing.
+    let manual = (!c.auto_commit || c.tx_open).then_some(c.tx_open);
+    let mut pending = None;
     let live = c.live.as_mut().unwrap();
     if t.cols.is_none() {
         match live.columns(&t.schema, &t.table) {
@@ -2039,7 +2271,11 @@ fn table_editor(ui: &mut egui::Ui, t: &mut TableTab, c: &mut ConnEntry, max_rows
                 );
             });
         }
-        Sub::Data => data_ui(ui, t, live, kind, &q, &pk, editable, max_rows),
+        Sub::Data => pending = data_ui(ui, t, live, kind, &q, &pk, editable, max_rows, manual),
+    }
+    if let Some(n) = pending {
+        c.tx_open = true;
+        c.tx_count += n;
     }
 }
 
@@ -2097,7 +2333,8 @@ fn data_ui(
     pk: &[String],
     editable: bool,
     max_rows: usize,
-) {
+    manual: Option<bool>,
+) -> Option<usize> {
     let mut reload = std::mem::take(&mut t.reload);
     let mut save = false;
     ui.horizontal(|ui| {
@@ -2158,15 +2395,30 @@ fn data_ui(
             }
         }
     });
+    let mut pending = None;
     if save {
         if let Some(g) = t.grid.as_ref() {
-            match save_changes(live, kind, q, pk, g) {
-                Ok(n) => {
+            let r = save_changes(live, kind, q, pk, g, manual);
+            match (r, manual) {
+                (Ok(n), None) => {
                     t.msg = format!("Saved {n} change(s).");
                     t.error = None;
                     reload = true;
                 }
-                Err(e) => t.error = Some(format!("Save failed, nothing was changed: {e}")),
+                (Ok(n), Some(_)) => {
+                    t.msg = format!("{n} change(s) written but NOT committed — press Commit in the toolbar to keep them.");
+                    t.error = None;
+                    reload = true;
+                    pending = Some(n);
+                }
+                (Err(e), None) => t.error = Some(format!("Save failed, nothing was changed: {e}")),
+                (Err(e), Some(open)) => {
+                    t.error = Some(format!("Save failed, this save was undone: {e}"));
+                    // A transaction may have been opened for it; keep the toolbar's Commit/Rollback visible.
+                    if !open {
+                        pending = Some(0);
+                    }
+                }
             }
         }
     }
@@ -2198,7 +2450,7 @@ fn data_ui(
     if let Some(e) = &t.error {
         ui.colored_label(ERR_COLOR, e);
     }
-    let Some(g) = t.grid.as_mut() else { return };
+    let Some(g) = t.grid.as_mut() else { return pending };
     let truncated = g.res.truncated;
     let shown = g.res.rows.len();
     egui::Panel::bottom(("pager", t.conn, &t.schema, &t.table)).show(ui, |ui| {
@@ -2242,10 +2494,19 @@ fn data_ui(
             t.reload = true;
         }
     }
+    pending
 }
 
 /// Write grid edits back as DELETE / UPDATE / INSERT in one transaction.
-fn save_changes(live: &mut Conn, kind: Kind, q: &str, pk: &[String], g: &Grid) -> Result<usize, String> {
+/// `manual` = Some(transaction already open) in manual-commit mode: changes are left uncommitted.
+fn save_changes(
+    live: &mut Conn,
+    kind: Kind,
+    q: &str,
+    pk: &[String],
+    g: &Grid,
+    manual: Option<bool>,
+) -> Result<usize, String> {
     let cols = &g.res.columns;
     let key_where = |r: usize| -> String {
         pk.iter()
@@ -2294,20 +2555,68 @@ fn save_changes(live: &mut Conn, kind: Kind, q: &str, pk: &[String], g: &Grid) -
             set.iter().map(|&c| kind.literal(g.value(r, c))).collect::<Vec<_>>().join(", ")
         ));
     }
-    live.query("BEGIN", 0)?;
+    let Some(tx_open) = manual else {
+        // Auto-commit: all or nothing, saved at once.
+        live.query("BEGIN", 0)?;
+        for s in &stmts {
+            if let Err(e) = live.query(s, 0) {
+                let _ = live.query("ROLLBACK", 0);
+                return Err(format!("{e}\n{s}"));
+            }
+        }
+        live.query("COMMIT", 0)?;
+        return Ok(stmts.len());
+    };
+    // Manual commit: join (or open) the transaction and stop there; the Commit button saves it.
+    // A savepoint undoes just this save if one statement fails, keeping earlier pending changes.
+    if !tx_open {
+        let begin = live.begin_sql();
+        live.query(begin, 0)?;
+    }
+    live.query("SAVEPOINT rdb_save", 0)?;
     for s in &stmts {
         if let Err(e) = live.query(s, 0) {
-            let _ = live.query("ROLLBACK", 0);
+            let _ = live.query("ROLLBACK TO SAVEPOINT rdb_save", 0);
             return Err(format!("{e}\n{s}"));
         }
     }
-    live.query("COMMIT", 0)?;
+    let _ = live.query("RELEASE SAVEPOINT rdb_save", 0);
     Ok(stmts.len())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_commit_keeps_changes_pending() {
+        let cfg = ConnConfig { kind: Kind::Sqlite, path: ":memory:".into(), auto_commit: false, ..Default::default() };
+        let mut e = ConnEntry::new(1, cfg);
+        assert!(e.connect() && !e.auto_commit);
+        let live = e.live.as_mut().unwrap();
+        live.query("create table t (id integer primary key, n text)", 0).unwrap();
+        live.query("insert into t (n) values ('a')", 0).unwrap();
+        let read = |c: &mut Conn| c.query("select n from t", 10).unwrap().rows[0][0].clone().unwrap();
+
+        // Rolled back: the edit disappears.
+        let mut g = Grid::new(live.query("select * from t", 10).unwrap());
+        g.changed.insert((0, 1), Some("b".into()));
+        assert_eq!(save_changes(live, Kind::Sqlite, "\"t\"", &["id".into()], &g, Some(false)), Ok(1));
+        assert_eq!(read(live), "b"); // visible inside the transaction
+        e.tx_open = true;
+        e.note_statement("update t set n = 'x'");
+        assert_eq!(e.tx_count, 1);
+        e.end_tx(false).unwrap();
+        assert!(!e.tx_open && e.tx_count == 0);
+        assert_eq!(read(e.live.as_mut().unwrap()), "a");
+
+        // Committed: the edit stays.
+        let live = e.live.as_mut().unwrap();
+        assert_eq!(save_changes(live, Kind::Sqlite, "\"t\"", &["id".into()], &g, Some(false)), Ok(1));
+        e.tx_open = true;
+        e.end_tx(true).unwrap();
+        assert_eq!(read(e.live.as_mut().unwrap()), "b");
+    }
+
     #[test]
     fn save_round_trip() {
         let mut c = Conn::Sqlite(rusqlite::Connection::open_in_memory().unwrap());
@@ -2318,7 +2627,7 @@ mod tests {
         g.deleted.insert(1);
         g.res.rows.push(vec![None, Some("new".into())]);
         g.inserted.insert(2);
-        assert_eq!(save_changes(&mut c, Kind::Sqlite, "\"t\"", &["id".into()], &g), Ok(3));
+        assert_eq!(save_changes(&mut c, Kind::Sqlite, "\"t\"", &["id".into()], &g, None), Ok(3));
         let r = c.query("select n from t order by id", 10).unwrap();
         assert_eq!(r.rows, vec![vec![Some("it's".to_string())], vec![Some("new".to_string())]]);
     }
