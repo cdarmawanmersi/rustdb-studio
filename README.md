@@ -6,6 +6,8 @@ A desktop database manager written in Rust (eframe/egui), in the spirit of DBeav
 
 - Connections to **SQLite**, **PostgreSQL** and **MySQL / MariaDB** (saved between runs, with a connection test)
 - Database navigator: connections → schemas → tables / views → columns, with filter and right-click actions
+- VS Code–style editor: line numbers, current-line and matching-bracket highlight, VS Code colours and Consolas font,
+  Tab/Shift+Tab indent, Ctrl+/ comment, Alt+↑/↓ move lines, auto-closing brackets and quotes, "Ln, Col" status line
 - SQL editor: syntax highlighting, autocomplete (tables, columns, aliases, keywords; Ctrl+Space), Ctrl+Enter runs the statement under the cursor, Alt+X runs the script
 - Queries run in the background with a Cancel button; PostgreSQL SELECTs fetch through a cursor so only the shown rows leave the server; "Fetch next" loads more
 - Response time for every query (result tab, footer and status bar)

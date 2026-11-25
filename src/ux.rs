@@ -49,25 +49,49 @@ pub fn info() -> Color32 {
     pick((150, 200, 230), (30, 100, 160))
 }
 
-/// SQL highlighting colours: keyword, 'string', "quoted name", number, comment, other.
-pub fn syntax() -> [Color32; 6] {
+/// SQL highlighting colours (VS Code "Dark+" / "Light+"):
+/// keyword, 'string', "quoted name", number, comment, other, function.
+pub fn syntax() -> [Color32; 7] {
     if dark() {
         [
-            Color32::from_rgb(110, 160, 240),
-            Color32::from_rgb(220, 160, 110),
-            Color32::from_rgb(150, 200, 230),
-            Color32::from_rgb(180, 210, 150),
-            Color32::from_rgb(110, 150, 110),
-            Color32::from_rgb(220, 220, 220),
+            Color32::from_rgb(86, 156, 214),
+            Color32::from_rgb(206, 145, 120),
+            Color32::from_rgb(156, 220, 254),
+            Color32::from_rgb(181, 206, 168),
+            Color32::from_rgb(106, 153, 85),
+            Color32::from_rgb(212, 212, 212),
+            Color32::from_rgb(220, 220, 170),
         ]
     } else {
         [
-            Color32::from_rgb(30, 80, 200),
-            Color32::from_rgb(170, 70, 20),
-            Color32::from_rgb(20, 110, 140),
-            Color32::from_rgb(30, 130, 60),
-            Color32::from_rgb(110, 130, 110),
-            Color32::from_rgb(30, 30, 35),
+            Color32::from_rgb(0, 0, 255),
+            Color32::from_rgb(163, 21, 21),
+            Color32::from_rgb(0, 16, 128),
+            Color32::from_rgb(9, 134, 88),
+            Color32::from_rgb(0, 128, 0),
+            Color32::from_rgb(0, 0, 0),
+            Color32::from_rgb(121, 94, 38),
+        ]
+    }
+}
+
+/// Code editor colours: background, line numbers, current line number, current line, matching bracket.
+pub fn editor() -> [Color32; 5] {
+    if dark() {
+        [
+            Color32::from_rgb(30, 30, 30),
+            Color32::from_rgb(110, 118, 129),
+            Color32::from_rgb(204, 204, 204),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+            Color32::from_rgba_unmultiplied(120, 120, 120, 90),
+        ]
+    } else {
+        [
+            Color32::WHITE,
+            Color32::from_rgb(35, 120, 147),
+            Color32::from_rgb(11, 33, 111),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 12),
+            Color32::from_rgba_unmultiplied(0, 0, 0, 40),
         ]
     }
 }

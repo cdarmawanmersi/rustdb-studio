@@ -12,6 +12,7 @@ State and decisions so a new session can pick up without re-reading history.
 | `src/export.rs` | Export writers: `to_xlsx` (rust_xlsxwriter), `to_json`, `to_inserts`. |
 | `src/plan.rs` | `explain_sql` per engine and `parse` of EXPLAIN output (PG JSON, MySQL JSON / ANALYZE text, SQLite QUERY PLAN) into `PlanNode`. |
 | `src/er.rs` | `ErDiagram`: loads tables + `Conn::foreign_keys`, grid layout in connection order (max 80 tables), draws on an `egui::Scene`. |
+| `src/editor.rs` | VS Code–style editor widget `editor::show` (line-number gutter, current-line + bracket highlight painted under the text via a reserved `Shape::Noop` slot, no wrapping with horizontal scroll, gutter click = go to line) + pure, tested edit ops (`indent`, `unindent`, `toggle_comment`, `move_lines`, `duplicate_lines`, `newline`, `auto_pair`, `matching_bracket`, `line_col`) applied in `handle_keys` before TextEdit sees the keys. `load_code_font` adds Consolas via a `FontProvider`. Used by SQL scripts and (read-only) the DDL tab. |
 | `src/ux.rs` | Theme (`apply`, dark/light palette functions used everywhere: `accent/ok/err/muted/code_bg/syntax/er/…`), pop-up notifications (`notify` from anywhere + `draw_toasts`), palette search (`matches`). |
 | `src/main.rs` | All UI (eframe/egui 0.37): App state, navigator tree, SQL editor tabs, result grid, table tabs (Properties / Data / DDL), dialogs, screenshot mode. |
 

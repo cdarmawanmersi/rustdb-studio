@@ -3,6 +3,7 @@
 mod ai;
 mod complete;
 mod db;
+mod editor;
 mod er;
 mod export;
 mod plan;
@@ -290,6 +291,8 @@ struct SqlTab {
     conn: Option<u64>,
     text: String,
     cursor: usize,
+    /// Other end of the selection (char index).
+    anchor: usize,
     results: Vec<(String, Grid)>,
     active: usize,
     log: Vec<(bool, String)>,
@@ -582,6 +585,7 @@ impl App {
             if shot.is_none() { cc.storage.and_then(|s| eframe::get_value(s, "state")) } else { None };
         let dark = saved.as_ref().is_none_or(|s| s.dark);
         ux::apply(&cc.egui_ctx, dark);
+        editor::load_code_font(&cc.egui_ctx);
         let mut app = App {
             conns: vec![],
             next_id: 1,
@@ -878,6 +882,7 @@ fn new_sql_tab(title: String, conn: Option<u64>, text: String) -> SqlTab {
         conn,
         text,
         cursor: 0,
+        anchor: 0,
         results: vec![],
         active: 0,
         log: vec![],
@@ -2194,9 +2199,10 @@ use format::KEYWORDS;
 
 fn sql_layout(text: &str) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
-    let font = egui::FontId::monospace(14.0);
+    let font = egui::FontId::monospace(editor::FONT_SIZE);
     let mut job = LayoutJob::default();
     let syn = ux::syntax();
+    const FUNCTIONS: &[&str] = &["COUNT", "SUM", "AVG", "MIN", "MAX", "ROUND", "COALESCE", "CAST"];
     let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
@@ -2227,7 +2233,15 @@ fn sql_layout(text: &str) -> egui::text::LayoutJob {
                     i += 1;
                 }
                 let w = text[start..i].to_ascii_uppercase();
-                if KEYWORDS.contains(&w.as_str()) { syn[0] } else { syn[5] }
+                // A word right before "(" is a function call (VS Code colours those yellow).
+                let call = b.get(i) == Some(&b'(');
+                if call && (FUNCTIONS.contains(&w.as_str()) || !KEYWORDS.contains(&w.as_str())) {
+                    syn[6]
+                } else if KEYWORDS.contains(&w.as_str()) {
+                    syn[0]
+                } else {
+                    syn[5]
+                }
             }
             _ => {
                 // Advance one whole UTF-8 character.
@@ -2430,41 +2444,34 @@ fn sql_editor(
     }
 
     let env = t.conn.and_then(|id| conns.iter().find(|c| c.id == id)).map(|c| c.cfg.env);
-    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-        let mut job = sql_layout(buf.as_str());
-        job.wrap.max_width = wrap;
-        ui.fonts_mut(|f| f.layout_job(job))
-    };
-    let (changed, caret, has_focus) = egui::ScrollArea::vertical()
-        .id_salt(("sqlscroll", tab_index))
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            let out = egui::TextEdit::multiline(&mut t.text)
-                .id_salt(("sqltext", tab_index))
-                .code_editor()
-                .desired_width(f32::INFINITY)
-                .min_size(ui.available_size())
-                .hint_text("Write SQL here…  (Ctrl+Space for suggestions)")
-                .layouter(&mut layouter)
-                .show(ui);
-            // A coloured frame reminds which kind of server this script talks to.
-            if let Some(e @ (db::Env::Test | db::Env::Production)) = env {
-                ui.painter().rect_stroke(
-                    out.response.rect,
-                    2.0,
-                    egui::Stroke::new(2.0, env_color(e)),
-                    egui::StrokeKind::Inside,
-                );
+    // Status line under the editor, like VS Code's: position, selection, indentation, language.
+    egui::Panel::bottom(("editor_status", tab_index)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let (line, col) = editor::line_col(&t.text, t.cursor);
+            ui.label(RichText::new(format!("Ln {line}, Col {col}")).small());
+            let selected = t.cursor.abs_diff(t.anchor);
+            if selected > 0 {
+                ui.label(RichText::new(format!("({selected} selected)")).small().weak());
             }
-            if let Some(r) = out.cursor_range {
-                t.cursor = r.primary.index.0;
-            }
-            t.edit_id = Some(out.response.id);
-            let caret = out.galley.pos_from_cursor(egui::text::CCursor::new(t.cursor)).translate(out.galley_pos.to_vec2());
-            let id = out.response.id;
-            (out.response.changed(), caret.left_bottom(), ui.ctx().memory(|m| m.has_focus(id)))
-        })
-        .inner;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new("SQL").small().weak());
+                ui.separator();
+                ui.label(RichText::new("Spaces: 4").small().weak());
+                ui.separator();
+                ui.label(RichText::new(format!("{} lines", t.text.split('\n').count())).small().weak());
+            });
+        });
+    });
+    let area = ui.available_rect_before_wrap();
+    let out = editor::show(ui, ("sqltext", tab_index), &mut t.text, &sql_layout);
+    // A coloured frame reminds which kind of server this script talks to.
+    if let Some(e @ (db::Env::Test | db::Env::Production)) = env {
+        ui.painter().rect_stroke(area, 2.0, egui::Stroke::new(2.0, env_color(e)), egui::StrokeKind::Inside);
+    }
+    t.cursor = out.cursor;
+    t.anchor = out.anchor;
+    t.edit_id = Some(out.id);
+    let (changed, caret, has_focus) = (out.changed, out.caret, out.focused);
 
     if changed || force {
         // Only suggest while typing a word (or after `alias.`), or when asked with Ctrl+Space.
@@ -3115,17 +3122,8 @@ fn table_editor(ui: &mut egui::Ui, t: &mut TableTab, c: &mut ConnEntry, max_rows
                     actions.push(Action::NewSql(Some(t.conn), ddl.clone(), false));
                 }
             });
-            egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-                let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _w: f32| {
-                    ui.fonts_mut(|f| f.layout_job(sql_layout(buf.as_str())))
-                };
-                ui.add(
-                    egui::TextEdit::multiline(&mut ddl.as_str())
-                        .code_editor()
-                        .desired_width(f32::INFINITY)
-                        .layouter(&mut layouter),
-                );
-            });
+            // Same editor as the SQL scripts, read-only.
+            editor::show(ui, ("ddl", t.conn, &t.schema, &t.table), &mut ddl.as_str(), &sql_layout);
         }
         Sub::Data => pending = data_ui(ui, t, live, kind, &q, &pk, editable, max_rows, manual),
     }
@@ -3452,6 +3450,10 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+T", "New SQL script"),
     ("Ctrl+W", "Close the current tab"),
     ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
+    ("Ctrl+/", "Comment / uncomment lines"),
+    ("Tab / Shift+Tab", "Indent / outdent lines"),
+    ("Alt+↑ / Alt+↓", "Move lines up / down"),
+    ("Shift+Alt+↓", "Copy line down"),
     ("Ctrl+C", "Copy the selected cell"),
     ("Ctrl + / Ctrl −", "Zoom in / out"),
     ("F1", "This list"),
