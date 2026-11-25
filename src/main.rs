@@ -97,6 +97,9 @@ struct Saved {
     /// AI assistant conversations.
     #[serde(default)]
     ai_chats: Vec<Conversation>,
+    /// Left sidebar collapsed to the slim strip.
+    #[serde(default)]
+    nav_collapsed: bool,
 }
 
 fn yes() -> bool {
@@ -454,6 +457,10 @@ struct App {
     last_status: String,
     /// Queries whose tab was closed while running; their connections come back here.
     orphans: Vec<Running>,
+    /// Left sidebar collapsed to the slim strip.
+    nav_collapsed: bool,
+    /// "Expand all" (true) / "Collapse all" (false) for the tree, applied on the next frame.
+    nav_force: Option<bool>,
 }
 
 use ai::{ChatMsg, Conversation, Role};
@@ -618,12 +625,15 @@ impl App {
             palette: None,
             last_status: "Ready".into(),
             orphans: vec![],
+            nav_collapsed: false,
+            nav_force: None,
         };
         match saved {
             Some(s) if !s.conns.is_empty() || !s.scripts.is_empty() => {
                 app.next_id = s.next_id;
                 app.snippets = s.snippets;
                 app.ai.history = s.ai_chats;
+                app.nav_collapsed = s.nav_collapsed;
                 app.max_rows = s.max_rows.max(1);
                 app.conns = s.conns.into_iter().map(|(id, c)| ConnEntry::new(id, c)).collect();
                 for (title, conn, text) in s.scripts {
@@ -1214,6 +1224,11 @@ fn dur_badge(ui: &mut egui::Ui, ms: f64) {
 // ---------------------------------------------------------------- frame
 
 impl eframe::App for App {
+    /// Test pictures must not remember tree / panel state between runs.
+    fn persist_egui_memory(&self) -> bool {
+        self.shot.is_none()
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.shot.is_some() {
             return;
@@ -1248,6 +1263,7 @@ impl eframe::App for App {
                 snippets: self.snippets.clone(),
                 dark: self.dark,
                 ai_chats: self.ai.history.clone(),
+                nav_collapsed: self.nav_collapsed,
             },
         );
     }
@@ -1309,9 +1325,25 @@ impl eframe::App for App {
                 });
             });
         });
-        egui::Panel::left("navigator").resizable(true).default_size(290.0).min_size(180.0).show(ui, |ui| {
-            self.navigator(ui, &mut actions);
-        });
+        // The sidebar slides between the full navigator and a slim strip of icons.
+        let mut expanded = !self.nav_collapsed;
+        egui::Panel::show_switched(
+            ui,
+            &mut expanded,
+            egui::Panel::left("nav_rail").resizable(false).exact_size(44.0),
+            egui::Panel::left("navigator").resizable(true).default_size(290.0).min_size(180.0),
+            |ui, open| {
+                if open {
+                    self.navigator(ui, &mut actions);
+                } else {
+                    self.nav_rail(ui, &mut actions);
+                }
+            },
+        );
+        // A button inside may have flipped it; otherwise the panel itself did (drag / double-click).
+        if expanded == self.nav_collapsed {
+            self.nav_collapsed = !expanded;
+        }
         self.ai_poll(&ctx);
         if self.ai.open {
             egui::Panel::right("ai").resizable(true).default_size(380.0).min_size(260.0).show(ui, |ui| {
@@ -1528,6 +1560,10 @@ impl App {
                 ui.checkbox(&mut self.show_history, "🕘 Query history");
                 ui.checkbox(&mut self.show_viewer, "🔍 Value viewer");
                 ui.checkbox(&mut self.show_snippets, "⭐ Snippets in the left panel");
+                let mut side = !self.nav_collapsed;
+                if ui.checkbox(&mut side, "Sidebar   (Ctrl+B)").changed() {
+                    self.nav_collapsed = !side;
+                }
                 ui.separator();
                 let zoom = ui.ctx().zoom_factor();
                 ui.horizontal(|ui| {
@@ -1706,20 +1742,36 @@ impl App {
     fn navigator(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            if ui.selectable_label(!self.show_snippets, RichText::new("Database Navigator").strong()).clicked() {
+            if ui.selectable_label(!self.show_snippets, RichText::new("🗄 Navigator").strong()).clicked() {
                 self.show_snippets = false;
             }
             if ui.selectable_label(self.show_snippets, format!("⭐ Snippets ({})", self.snippets.len())).clicked() {
                 self.show_snippets = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if !self.show_snippets && ui.small_button("➕").on_hover_text("New connection").clicked() {
-                    actions.push(Action::NewConn);
+                if ui.small_button("◀").on_hover_text("Hide the sidebar (Ctrl+B)").clicked() {
+                    self.nav_collapsed = true;
                 }
             });
         });
         let hint = if self.show_snippets { "🔍 Filter snippets…" } else { "🔍 Filter tables…" };
-        ui.add(egui::TextEdit::singleline(&mut self.nav_filter).hint_text(hint).desired_width(f32::INFINITY));
+        ui.horizontal(|ui| {
+            // Buttons on the right, the filter takes the rest.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.show_snippets {
+                    if ui.small_button("➕").on_hover_text("New connection").clicked() {
+                        actions.push(Action::NewConn);
+                    }
+                    if ui.small_button("⬆").on_hover_text("Collapse all").clicked() {
+                        self.nav_force = Some(false);
+                    }
+                    if ui.small_button("⬇").on_hover_text("Expand all (connected databases)").clicked() {
+                        self.nav_force = Some(true);
+                    }
+                }
+                ui.add(egui::TextEdit::singleline(&mut self.nav_filter).hint_text(hint).desired_width(f32::INFINITY));
+            });
+        });
         if self.show_snippets {
             ui.separator();
             self.snippets_list(ui, actions);
@@ -1734,8 +1786,49 @@ impl App {
                     actions.push(Action::NewConn);
                 }
             }
+            // Expand / collapse all applies for this one frame.
+            let force = self.nav_force.take();
             for c in &mut self.conns {
-                conn_tree(ui, c, &filter, actions);
+                conn_tree(ui, c, &filter, actions, force);
+            }
+        });
+    }
+
+    /// The slim strip shown while the sidebar is collapsed.
+    fn nav_rail(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        ui.add_space(6.0);
+        ui.vertical_centered(|ui| {
+            let big = |t: &str| egui::Button::new(RichText::new(t).size(16.0)).frame(false).min_size(egui::vec2(32.0, 32.0));
+            if ui.add(big("▶")).on_hover_text("Show the sidebar (Ctrl+B)").clicked() {
+                self.nav_collapsed = false;
+            }
+            ui.separator();
+            if ui.add(big("🗄")).on_hover_text("Database navigator").clicked() {
+                self.nav_collapsed = false;
+                self.show_snippets = false;
+            }
+            if ui.add(big("⭐")).on_hover_text(format!("Snippets ({})", self.snippets.len())).clicked() {
+                self.nav_collapsed = false;
+                self.show_snippets = true;
+            }
+            if ui.add(big("🔎")).on_hover_text("Search tables, snippets, commands (Ctrl+K)").clicked() {
+                self.palette = Some((String::new(), 0));
+            }
+            if ui.add(big("➕")).on_hover_text("New connection").clicked() {
+                actions.push(Action::NewConn);
+            }
+            // Connection lights: green = connected, red = error.
+            ui.separator();
+            for c in &self.conns {
+                let (dot, color) = match (c.live.is_some(), c.error.is_some()) {
+                    (true, _) => ("●", ux::ok()),
+                    (false, true) => ("●", ux::err()),
+                    _ => ("○", ux::muted()),
+                };
+                let r = ui.add(egui::Button::new(RichText::new(dot).color(color)).frame(false));
+                if r.on_hover_text(format!("{} — {}", c.cfg.name, c.cfg.env.label())).clicked() {
+                    actions.push(Action::NewSql(Some(c.id), String::new(), false));
+                }
             }
         });
     }
@@ -2013,7 +2106,7 @@ fn connection_form(ui: &mut egui::Ui, cfg: &mut ConnConfig) {
 
 // ---------------------------------------------------------------- navigator tree
 
-fn conn_tree(ui: &mut egui::Ui, c: &mut ConnEntry, filter: &str, actions: &mut Vec<Action>) {
+fn conn_tree(ui: &mut egui::Ui, c: &mut ConnEntry, filter: &str, actions: &mut Vec<Action>, force: Option<bool>) {
     let id = c.id;
     let dot = if c.live.is_some() { "🟢" } else if c.error.is_some() { "🔴" } else { "⚪" };
     let icon = match c.cfg.kind {
@@ -2029,6 +2122,8 @@ fn conn_tree(ui: &mut egui::Ui, c: &mut ConnEntry, filter: &str, actions: &mut V
     let header = egui::CollapsingHeader::new(label)
         .id_salt(("conn", id))
         .default_open(c.live.is_some())
+        // "Expand all" only opens connected databases, so it never starts slow connection attempts.
+        .open(force.filter(|open| !open || c.live.is_some()))
         .show(ui, |ui| {
             if c.busy {
                 ui.label(RichText::new("⏳ running a query…").weak().small());
@@ -2050,13 +2145,14 @@ fn conn_tree(ui: &mut egui::Ui, c: &mut ConnEntry, filter: &str, actions: &mut V
             let schemas = c.schemas.clone().unwrap_or_default();
             for s in schemas {
                 if c.cfg.kind == Kind::Sqlite {
-                    schema_body(ui, c, &s, filter, actions);
+                    schema_body(ui, c, &s, filter, actions, force);
                     continue;
                 }
                 let resp = egui::CollapsingHeader::new(format!("📁 {s}"))
                     .id_salt(("schema", id, &s))
                     .default_open(false)
-                    .show(ui, |ui| schema_body(ui, c, &s, filter, actions));
+                    .open(force)
+                    .show(ui, |ui| schema_body(ui, c, &s, filter, actions, force));
                 resp.header_response.context_menu(|ui| {
                     if ui.button("📝 New SQL script").clicked() {
                         actions.push(Action::NewSql(Some(id), String::new(), false));
@@ -2117,7 +2213,7 @@ fn conn_tree(ui: &mut egui::Ui, c: &mut ConnEntry, filter: &str, actions: &mut V
     });
 }
 
-fn schema_body(ui: &mut egui::Ui, c: &mut ConnEntry, schema: &str, filter: &str, actions: &mut Vec<Action>) {
+fn schema_body(ui: &mut egui::Ui, c: &mut ConnEntry, schema: &str, filter: &str, actions: &mut Vec<Action>, force: Option<bool>) {
     if !c.tables.contains_key(schema) {
         let Some(live) = c.live.as_mut() else { return };
         match live.tables(schema) {
@@ -2140,19 +2236,29 @@ fn schema_body(ui: &mut egui::Ui, c: &mut ConnEntry, schema: &str, filter: &str,
         egui::CollapsingHeader::new(format!("{label} ({})", list.len()))
             .id_salt((c.id, schema, label))
             .default_open(true)
+            .open(force)
             .show(ui, |ui| {
                 for (t, _) in list {
-                    table_node(ui, c, schema, &t, is_view, actions);
+                    table_node(ui, c, schema, &t, is_view, actions, force);
                 }
             });
     }
 }
 
-fn table_node(ui: &mut egui::Ui, c: &mut ConnEntry, schema: &str, table: &str, view: bool, actions: &mut Vec<Action>) {
+fn table_node(
+    ui: &mut egui::Ui,
+    c: &mut ConnEntry,
+    schema: &str,
+    table: &str,
+    view: bool,
+    actions: &mut Vec<Action>,
+    force: Option<bool>,
+) {
     let id = c.id;
     let resp = egui::CollapsingHeader::new(format!("{} {table}", if view { "👁" } else { "▦" }))
         .id_salt(("table", id, schema, table))
         .default_open(false)
+        .open(force.filter(|open| !open))
         .show(ui, |ui| {
             let key = (schema.to_string(), table.to_string());
             if !c.columns.contains_key(&key) {
@@ -3449,6 +3555,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Space", "Suggestions (autocomplete)"),
     ("Ctrl+T", "New SQL script"),
     ("Ctrl+W", "Close the current tab"),
+    ("Ctrl+B", "Show / hide the sidebar"),
     ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
     ("Ctrl+/", "Comment / uncomment lines"),
     ("Tab / Shift+Tab", "Indent / outdent lines"),
@@ -3469,6 +3576,8 @@ enum PaletteAct {
     Theme,
     Viewer,
     Snippets,
+    Sidebar,
+    ExpandTree(bool),
 }
 
 impl App {
@@ -3476,6 +3585,9 @@ impl App {
         let k = |m: Modifiers, key: Key| ctx.input_mut(|i| i.consume_key(m, key));
         if k(Modifiers::CTRL, Key::K) {
             self.palette = if self.palette.is_some() { None } else { Some((String::new(), 0)) };
+        }
+        if k(Modifiers::CTRL, Key::B) {
+            self.nav_collapsed = !self.nav_collapsed;
         }
         if k(Modifiers::NONE, Key::F1) {
             self.show_shortcuts = !self.show_shortcuts;
@@ -3520,6 +3632,9 @@ impl App {
             ("Query history".into(), "window", PaletteAct::History),
             ("Value viewer".into(), "window", PaletteAct::Viewer),
             ("Snippets".into(), "left panel", PaletteAct::Snippets),
+            ("Show / hide sidebar".into(), "Ctrl+B", PaletteAct::Sidebar),
+            ("Expand all in navigator".into(), "tree", PaletteAct::ExpandTree(true)),
+            ("Collapse all in navigator".into(), "tree", PaletteAct::ExpandTree(false)),
             ("Switch light / dark theme".into(), "", PaletteAct::Theme),
             ("Keyboard shortcuts".into(), "F1", PaletteAct::Shortcuts),
         ];
@@ -3629,7 +3744,16 @@ impl App {
                     PaletteAct::Ai => self.ai.open = !self.ai.open,
                     PaletteAct::History => self.show_history = true,
                     PaletteAct::Viewer => self.show_viewer = true,
-                    PaletteAct::Snippets => self.show_snippets = true,
+                    PaletteAct::Snippets => {
+                        self.show_snippets = true;
+                        self.nav_collapsed = false;
+                    }
+                    PaletteAct::Sidebar => self.nav_collapsed = !self.nav_collapsed,
+                    PaletteAct::ExpandTree(open) => {
+                        self.nav_collapsed = false;
+                        self.show_snippets = false;
+                        self.nav_force = Some(open);
+                    }
                     PaletteAct::Shortcuts => self.show_shortcuts = true,
                     PaletteAct::Theme => {
                         let d = !self.dark;
