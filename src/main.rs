@@ -1596,7 +1596,7 @@ impl App {
                     self.palette = Some((String::new(), 0));
                 }
                 ui.separator();
-                if ui.button("About").clicked() {
+                if ui.add(item("About", &format!("v{}", env!("CARGO_PKG_VERSION")))).clicked() {
                     self.show_about = true;
                 }
             });
@@ -2016,6 +2016,7 @@ impl App {
         if self.show_about {
             egui::Window::new("About").collapsible(false).open(&mut self.show_about).show(ctx, |ui| {
                 ui.heading(APP_NAME);
+                ui.label(RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION"))).strong().color(ux::accent()));
                 ui.label("A database manager written in Rust.");
                 ui.label("SQLite, PostgreSQL and MySQL / MariaDB.");
             });

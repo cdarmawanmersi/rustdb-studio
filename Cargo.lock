@@ -3350,7 +3350,7 @@ dependencies = [
 
 [[package]]
 name = "rustdb-studio"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "eframe",
  "egui_extras",

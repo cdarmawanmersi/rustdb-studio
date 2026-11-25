@@ -42,6 +42,8 @@ State and decisions so a new session can pick up without re-reading history.
 
 ## Traps
 
+- "Feature X doesn't work": first check which exe the person runs (`Get-Process rustdb-studio | % Path`). The installed copy lives in `%LOCALAPPDATA%\RustDB Studio` and only updates from an installer. Help → About and the Help menu show the version. Real keystrokes can be tested by building to `--target-dir target/keytest`, starting it with a temporary `persistence_path` and sending `WScript.Shell.SendKeys` to that process id (Ctrl+/ verified to arrive as Key::Slash + ctrl and to toggle comments).
+
 - Renderer is **glow** (`default-features = false`): the wgpu renderer randomly killed the process (exit 2173) on this machine. Keep the `system_fonts` feature or emoji icons render as boxes.
 - eframe restores a saved minimized window (0×0 at -32000) even with `persist_window = false`; `App::rescue_window` fixes it. Screenshot mode uses its own `persistence_path` in the temp folder.
 - `Response::has_focus()` also needs the OS window focused; autocomplete uses `memory().has_focus(id)` instead.
