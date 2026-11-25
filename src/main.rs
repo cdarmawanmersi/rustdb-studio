@@ -62,6 +62,17 @@ fn main() -> eframe::Result {
     eframe::run_native(APP_NAME, options, Box::new(move |cc| Ok(Box::new(App::new(cc, shot, open_file)))))
 }
 
+/// Whether the sidebar ends up collapsed after a frame. `before` = collapsed at the start,
+/// `after_buttons` = after the ◀ / ▶ buttons inside ran, `panel_expanded` = what the panel itself reports
+/// (dragging its edge or double-clicking it). A button click must win over the panel's stale state.
+fn sidebar_collapsed(before: bool, after_buttons: bool, panel_expanded: bool) -> bool {
+    if after_buttons != before {
+        after_buttons
+    } else {
+        !panel_expanded
+    }
+}
+
 /// The SQLite file given on the command line, if any (not the `--screenshot` picture path).
 fn sqlite_arg(args: &[String]) -> Option<PathBuf> {
     let mut skip_next = false;
@@ -1326,7 +1337,8 @@ impl eframe::App for App {
             });
         });
         // The sidebar slides between the full navigator and a slim strip of icons.
-        let mut expanded = !self.nav_collapsed;
+        let before = self.nav_collapsed;
+        let mut expanded = !before;
         egui::Panel::show_switched(
             ui,
             &mut expanded,
@@ -1340,10 +1352,7 @@ impl eframe::App for App {
                 }
             },
         );
-        // A button inside may have flipped it; otherwise the panel itself did (drag / double-click).
-        if expanded == self.nav_collapsed {
-            self.nav_collapsed = !expanded;
-        }
+        self.nav_collapsed = sidebar_collapsed(before, self.nav_collapsed, expanded);
         self.ai_poll(&ctx);
         if self.ai.open {
             egui::Panel::right("ai").resizable(true).default_size(380.0).min_size(260.0).show(ui, |ui| {
@@ -4314,6 +4323,19 @@ mod tests {
         e.tx_open = true;
         e.end_tx(true).unwrap();
         assert_eq!(read(e.live.as_mut().unwrap()), "b");
+    }
+
+    #[test]
+    fn sidebar_buttons_win() {
+        // ◀ clicked while open: the panel still says "expanded" this frame, the button must win.
+        assert!(sidebar_collapsed(false, true, true));
+        // ▶ clicked on the strip: the panel still says "collapsed", the button must win.
+        assert!(!sidebar_collapsed(true, false, false));
+        // No button: follow the panel (e.g. its edge was dragged shut / open).
+        assert!(sidebar_collapsed(false, false, false));
+        assert!(!sidebar_collapsed(true, true, true));
+        // Nothing happened: stays as it was.
+        assert!(!sidebar_collapsed(false, false, true));
     }
 
     #[test]
