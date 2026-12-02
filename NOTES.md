@@ -34,6 +34,8 @@ State and decisions so a new session can pick up without re-reading history.
 
 ## Packaging
 
+- **Updates** (`src/update.rs`): at start-up (not in screenshot mode) and from Help → Check for updates, the app asks `api.github.com/repos/<REPO>/releases/latest` (ureq, 15 s timeout). A newer `tag_name` shows a banner (`App::update_banner`: Update now / What's new / Later / Skip this version; skipped version saved in `Saved.skipped_version`). Update now downloads the `*-setup.exe` asset (GitHub URLs only, progress + cancel) to `%TEMP%\rustdb-studio-update`, starts it and closes the app. A private repo → 404 → silent (manual check explains). `RUSTDB_UPDATE_REPO` overrides the repo. Versions before 0.1.3 have no updater, so those users must install once by hand.
+
 - Installer: `cargo packager --release` (cargo-packager 0.11.8, installed in ~/.cargo/bin). Config is in `[package.metadata.packager]` in Cargo.toml: NSIS, `installer-mode = "currentUser"` (note: *installer*-mode), output in `dist/` (git-ignored). Associates .sqlite/.sqlite3/.db3.
 - `build.rs` embeds `assets/icon.ico` + product name via winresource (MSVC rc.exe); `assets/icon.png` is the window icon (`include_bytes!`). `assets/make_icon.py` (Pillow) redraws both. The image generator had no fal.ai key, so the icon is drawn in code.
 - `sqlite_arg` picks a database file from the command line → `App::open_sqlite_file` reuses or adds the connection. With a file on first start, no sample DB is created.

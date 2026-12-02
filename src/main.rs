@@ -7,6 +7,7 @@ mod editor;
 mod er;
 mod export;
 mod plan;
+mod update;
 mod ux;
 mod format;
 
@@ -111,6 +112,9 @@ struct Saved {
     /// Left sidebar collapsed to the slim strip.
     #[serde(default)]
     nav_collapsed: bool,
+    /// "Skip this version" in the update offer.
+    #[serde(default)]
+    skipped_version: String,
 }
 
 fn yes() -> bool {
@@ -472,6 +476,22 @@ struct App {
     nav_collapsed: bool,
     /// "Expand all" (true) / "Collapse all" (false) for the tree, applied on the next frame.
     nav_force: Option<bool>,
+    upd: Updates,
+}
+
+/// Update offer state (see `update.rs`).
+#[derive(Default)]
+struct Updates {
+    /// A check is running; `manual` = started from the Help menu (then always report the outcome).
+    checking: Option<(std::sync::mpsc::Receiver<update::Check>, bool)>,
+    /// A newer release to offer.
+    offer: Option<update::Release>,
+    /// The banner was dismissed for this session ("Later").
+    later: bool,
+    skipped: String,
+    show_notes: bool,
+    download: Option<(update::Progress, std::sync::mpsc::Receiver<Result<PathBuf, String>>)>,
+    error: Option<String>,
 }
 
 use ai::{ChatMsg, Conversation, Role};
@@ -638,6 +658,7 @@ impl App {
             orphans: vec![],
             nav_collapsed: false,
             nav_force: None,
+            upd: Updates::default(),
         };
         match saved {
             Some(s) if !s.conns.is_empty() || !s.scripts.is_empty() => {
@@ -645,6 +666,7 @@ impl App {
                 app.snippets = s.snippets;
                 app.ai.history = s.ai_chats;
                 app.nav_collapsed = s.nav_collapsed;
+                app.upd.skipped = s.skipped_version;
                 app.max_rows = s.max_rows.max(1);
                 app.conns = s.conns.into_iter().map(|(id, c)| ConnEntry::new(id, c)).collect();
                 for (title, conn, text) in s.scripts {
@@ -678,6 +700,10 @@ impl App {
         }
         if let Some(file) = open_file {
             app.open_sqlite_file(&file);
+        }
+        // Look for a newer version once at start-up (quietly; never in test pictures).
+        if app.shot.is_none() {
+            app.start_update_check(&cc.egui_ctx, false);
         }
         app
     }
@@ -1275,6 +1301,7 @@ impl eframe::App for App {
                 dark: self.dark,
                 ai_chats: self.ai.history.clone(),
                 nav_collapsed: self.nav_collapsed,
+                skipped_version: self.upd.skipped.clone(),
             },
         );
     }
@@ -1317,6 +1344,7 @@ impl eframe::App for App {
         self.global_keys(&ctx, &mut actions);
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui, &mut actions));
+        self.update_banner(ui);
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.horizontal(|ui| {
                 let live = self.conns.iter().filter(|c| c.live.is_some()).count();
@@ -1596,6 +1624,10 @@ impl App {
                     self.palette = Some((String::new(), 0));
                 }
                 ui.separator();
+                if ui.add_enabled(self.upd.checking.is_none(), egui::Button::new("⬆ Check for updates…")).clicked() {
+                    self.start_update_check(ui.ctx(), true);
+                    ui.close();
+                }
                 if ui.add(item("About", &format!("v{}", env!("CARGO_PKG_VERSION")))).clicked() {
                     self.show_about = true;
                 }
@@ -3553,6 +3585,145 @@ fn save_changes(
     }
     let _ = live.query("RELEASE SAVEPOINT rdb_save", 0);
     Ok(stmts.len())
+}
+
+// ---------------------------------------------------------------- updates
+
+impl App {
+    /// Ask GitHub for a newer version in the background. `manual` = from the Help menu.
+    fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.upd.checking.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(update::check());
+            ctx.request_repaint();
+        });
+        self.upd.checking = Some((rx, manual));
+        if manual {
+            self.upd.later = false;
+        }
+    }
+
+    /// Under the toolbar: "a new version is available", download progress, or an error.
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        // Results of a check.
+        if let Some((rx, manual)) = &self.upd.checking {
+            let manual = *manual;
+            if let Ok(result) = rx.try_recv() {
+                self.upd.checking = None;
+                match result {
+                    update::Check::Newer(r) => {
+                        if manual || r.version != self.upd.skipped {
+                            self.upd.offer = Some(r);
+                            self.upd.later = false;
+                        }
+                    }
+                    update::Check::UpToDate if manual => {
+                        ux::notify(format!("You have the latest version (v{}).", update::CURRENT), false)
+                    }
+                    update::Check::Unavailable(why) if manual => ux::notify(format!("Couldn't check for updates: {why}"), true),
+                    // Automatic checks stay quiet when there's nothing to say.
+                    _ => {}
+                }
+            }
+        }
+        // A finished download: start the installer and close, so it can replace the app.
+        if let Some((_, rx)) = &self.upd.download {
+            if let Ok(done) = rx.try_recv() {
+                self.upd.download = None;
+                match done.and_then(|path| std::process::Command::new(&path).spawn().map_err(|e| format!("couldn't start the installer: {e}"))) {
+                    Ok(_) => {
+                        ux::notify("Installing the update — RustDB Studio will close now.", false);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => self.upd.error = Some(e),
+                }
+            }
+        }
+        let Some(rel) = self.upd.offer.clone() else { return };
+        if self.upd.later && self.upd.download.is_none() && self.upd.error.is_none() {
+            return;
+        }
+        egui::Panel::top("update_banner").show(ui, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("⬆").size(16.0).color(ux::accent()));
+                if let Some((p, _)) = &self.upd.download {
+                    // Downloading: progress bar and cancel.
+                    let (done, total) = (p.done.load(std::sync::atomic::Ordering::Relaxed), p.total.load(std::sync::atomic::Ordering::Relaxed));
+                    let mb = |b: u64| b as f32 / 1_048_576.0;
+                    ui.label(format!("Downloading RustDB Studio v{}…", rel.version));
+                    let frac = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(frac).desired_width(220.0).text(format!("{:.1} / {:.1} MB", mb(done), mb(total.max(done)))));
+                    if ui.button("Cancel").clicked() {
+                        p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                    return;
+                }
+                if let Some(e) = self.upd.error.clone() {
+                    ui.colored_label(ux::err(), format!("Update failed: {e}"));
+                    if ui.button("Open download page").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(rel.page.clone()));
+                    }
+                    if ui.button("Close").clicked() {
+                        self.upd.error = None;
+                        self.upd.later = true;
+                    }
+                    return;
+                }
+                ui.label(RichText::new(format!("RustDB Studio v{} is available", rel.version)).strong());
+                ui.label(RichText::new(format!("(you have v{})", update::CURRENT)).weak());
+                ui.separator();
+                let update_now = egui::Button::new(RichText::new("Update now").strong().color(Color32::WHITE)).fill(ux::ok().gamma_multiply(0.8));
+                if ui.add(update_now).on_hover_text("Downloads the installer, closes the app and installs the update. Your connections and scripts are kept.").clicked() {
+                    match rel.installer.clone() {
+                        Some((url, name, size)) => {
+                            let p = update::Progress::default();
+                            p.total.store(size, std::sync::atomic::Ordering::Relaxed);
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let (p2, ctx2) = (p.clone(), ctx.clone());
+                            std::thread::spawn(move || {
+                                let _ = tx.send(update::download(&url, &name, &p2));
+                                ctx2.request_repaint();
+                            });
+                            self.upd.download = Some((p, rx));
+                        }
+                        // No installer attached to the release: open its page instead.
+                        None => ctx.open_url(egui::OpenUrl::new_tab(rel.page.clone())),
+                    }
+                }
+                if ui.button("What's new").clicked() {
+                    self.upd.show_notes = true;
+                }
+                if ui.button("Later").on_hover_text("Ask again next time the app starts").clicked() {
+                    self.upd.later = true;
+                }
+                if ui.button("Skip this version").clicked() {
+                    self.upd.skipped = rel.version.clone();
+                    self.upd.offer = None;
+                }
+            });
+            ui.add_space(3.0);
+        });
+        // Release notes window.
+        let mut open = self.upd.show_notes;
+        egui::Window::new(format!("What's new in v{}", rel.version)).open(&mut open).default_size([520.0, 380.0]).show(&ctx, |ui| {
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                let notes = if rel.notes.trim().is_empty() { "No release notes." } else { rel.notes.as_str() };
+                ui.add(egui::Label::new(notes.replace("**", "")).wrap());
+            });
+            ui.separator();
+            if ui.link("Open the release page on GitHub").clicked() {
+                ctx.open_url(egui::OpenUrl::new_tab(rel.page.clone()));
+            }
+        });
+        self.upd.show_notes = open;
+    }
 }
 
 // ---------------------------------------------------------------- shortcuts & command palette

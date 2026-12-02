@@ -48,6 +48,9 @@ over the old one updates in place. The icon is drawn by `assets/make_icon.py`.
 
 ## Publishing a release on GitHub
 
+Installed copies (v0.1.3 and later) check GitHub for a newer release at start-up and offer to update in one click
+(Help → Check for updates does it on demand). This needs the releases to be visible to the public, i.e. a public repository.
+
 Releases are built by GitHub itself (`.github/workflows/release.yml`): push a version tag and three downloads appear
 under **Releases** a few minutes later: the `.exe` installer (per user, no admin), an `.msi` (all users, for IT
 roll-out) and a portable `.zip`. Nothing needs to be uploaded by hand.
